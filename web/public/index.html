@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Grok Build" />
+<meta name="theme-color" content="#181818" />
+<link rel="manifest" href="/manifest.json" />
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+<link rel="stylesheet" href="/public/theme.css" />
+<link rel="stylesheet" href="/media/chat.css" />
+<title>Grok Build (web)</title>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="logo" aria-hidden="true">◆</span><h1 class="title">Grok Build</h1><span id="authDot" class="dot" role="img" title="auth" aria-label="Authentication status unknown"></span></div>
+    <div class="controls">
+      <select id="modelSelect" title="Model" aria-label="Model"></select>
+      <select id="modeSelect" title="Permission mode" aria-label="Permission mode">
+        <option value="bypassPermissions">tools: auto</option>
+        <option value="acceptEdits">edits: auto</option>
+        <option value="auto">auto-review</option>
+        <option value="plan">plan (read-only)</option>
+        <option value="dontAsk">strict</option>
+        <option value="default">ask</option>
+      </select>
+      <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
+      <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
+      <button id="alertsBtn" type="button" class="icon hidden" title="Enable Alerts" aria-label="Enable Alerts">🔔</button>
+      <button id="signIn" type="button" class="icon" title="Sign in / re-auth" aria-label="Sign in instructions">⟲</button>
+      <button id="settings" type="button" class="icon" title="Settings" aria-label="Settings info">⚙</button>
+    </div>
+  </header>
+  <main id="transcript" class="transcript"></main>
+  <div id="srStatus" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  <footer class="composer">
+    <div class="ctxline"><span id="cwdLabel"></span><span id="statsLabel" class="muted"></span><span id="sessionLabel" class="muted"></span></div>
+    <div id="ctxbar" class="ctxbar hidden" role="progressbar" aria-label="Context window usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Estimated context usage"><div class="ctxbar-track"><div id="ctxbarfill" class="ctxbar-fill"></div></div><span id="ctxbarlabel" class="muted"></span></div>
+    <div id="queueRow" class="queue hidden"></div>
+    <div class="inputrow">
+      <textarea id="input" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" aria-label="Message Grok" placeholder="Ask Grok…  (Enter to send, Shift+Enter for newline)"></textarea>
+      <button id="send" type="button" class="send" title="Send">Send</button>
+      <button id="stop" type="button" class="stop hidden" title="Stop">Stop</button>
+    </div>
+    <div class="hint muted" id="hint">Local web GUI — no VS Code reload needed</div>
+  </footer>
+  <dialog id="pairDialog" class="pair-dialog" aria-labelledby="pairDialogTitle">
+    <h2 id="pairDialogTitle">Pair this device</h2>
+    <p class="muted">Enter the access token printed by <code>grok-build-gui/web/server.js</code> (saved in <code>~/.grok/gui-web-url</code>) to sign in.</p>
+    <label for="pairTokenInput">Access token
+      <input id="pairTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token…" />
+    </label>
+    <div id="pairError" class="pair-error hidden" role="alert"></div>
+    <div class="pair-actions">
+      <button id="pairSubmit" type="button" class="send">Pair</button>
+    </div>
+  </dialog>
+  <script src="/public/bridge.js"></script>
+  <script src="/media/chat.js"></script>
+</body>
+</html>

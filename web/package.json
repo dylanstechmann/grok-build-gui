@@ -1,0 +1,9 @@
+{
+  "name": "grok-build-gui-web",
+  "version": "0.8.0",
+  "private": true,
+  "description": "Optional standalone Web GUI / iPhone PWA push dependencies (excluded from VS Code VSIX).",
+  "optionalDependencies": {
+    "web-push": "^3.6.7"
+  }
+}

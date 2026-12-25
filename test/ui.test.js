@@ -1,0 +1,591 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { ROOT, makeMinimalDom } = require('./helpers');
+
+function loadChatDom(opts = {}) {
+  const dom = makeMinimalDom([
+    'transcript', 'srStatus', 'untrustedBanner', ['manageTrustBtn', 'button'],
+    ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
+    ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
+    'statsLabel', 'authDot', 'hint', ['fileCtx', 'button'], 'ctxbar', 'ctxbarfill', 'ctxbarlabel',
+    ['newChat', 'button'], ['history', 'button'], ['settings', 'button'], 'queueRow',
+  ], opts);
+  const src = fs.readFileSync(path.join(ROOT, 'media/chat.js'), 'utf8');
+  vm.runInNewContext(src, dom.sandbox, { filename: 'media/chat.js' });
+  return dom;
+}
+
+function loadSettingsDom() {
+  const dom = makeMinimalDom([
+    ['back', 'button'],
+    ['tabbtn-general', 'button'], ['tabbtn-auth', 'button'], ['tabbtn-history', 'button'], ['tabbtn-about', 'button'],
+    'tab-general', 'tab-auth', 'tab-history', 'tab-about',
+    ['setting-model', 'select'], ['setting-mode', 'select'], ['setting-showthinking', 'input'],
+    ['setting-exepath', 'input'], ['setting-extraargs', 'input'], ['setting-includefile', 'input'],
+    ['setting-ctxwindow', 'input'], ['setting-compactmodel', 'input'], ['setting-streampartial', 'input'],
+    ['setting-effort', 'select'], ['setting-timestamps', 'select'], ['setting-maxhistory', 'input'],
+    ['setting-save', 'button'], 'setting-dirty', 'setting-error', ['history-save-max', 'button'],
+    'auth-status', ['auth-signin', 'button'], ['auth-signout', 'button'], ['auth-refresh', 'button'],
+    ['history-list', 'button'], ['history-clear', 'button'], 'history-list-out', 'cli-version',
+    ['confirm-clear-dialog', 'dialog'],
+  ]);
+  for (const t of ['general', 'auth', 'history', 'about']) {
+    const b = dom.byId.get('tabbtn-' + t);
+    b.className = 'tab';
+    b.dataset.tab = t;
+  }
+  const extraArgsSrc = fs.readFileSync(path.join(ROOT, 'media/extra-args.js'), 'utf8');
+  const src = fs.readFileSync(path.join(ROOT, 'media/settings.js'), 'utf8');
+  vm.runInNewContext(extraArgsSrc, dom.sandbox, { filename: 'media/extra-args.js' });
+  vm.runInNewContext(src, dom.sandbox, { filename: 'media/settings.js' });
+  return dom;
+}
+
+test('chat.js: batches thinking_delta and text_delta via rAF, skips scrollDown during replay, shows waiting indicator', () => {
+  const dom = loadChatDom({ deferredRaf: true });
+
+  // 1. Live turn shows waiting indicator, batches thinking_delta & text_delta via rAF
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'Hello' } });
+  assert.ok(dom.byId.get('transcript').querySelector('.waiting'), 'live turn should show waiting indicator');
+
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'thinking_delta', text: 'Part 1 ' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'thinking_delta', text: 'Part 2' } });
+  assert.equal(dom.byId.get('transcript').querySelector('.waiting'), null, 'waiting indicator clears on first event');
+  const trace = dom.byId.get('transcript').querySelector('.trace');
+  assert.equal(trace.textContent, '', 'thinking_delta must wait for rAF instead of synchronous DOM thrashing');
+  assert.equal(dom.pendingRafCount(), 1, 'multiple thinking_deltas coalesce into a single rAF');
+
+  dom.flushRaf();
+  assert.equal(trace.textContent, 'Part 1 Part 2');
+
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'text_delta', text: 'Hello ' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'text_delta', text: '**world**' } });
+  const textEl = dom.byId.get('transcript').querySelector('.text');
+  assert.equal(textEl.innerHTML, '', 'text_delta must wait for rAF');
+  dom.flushRaf();
+  assert.ok(textEl.innerHTML.includes('<strong>world</strong>'));
+
+  // 2. Replay of 200 events must NOT call scrollDown on every event (only once at end)
+  const bigReplay = [{ kind: 'turn_start', prompt: 'Big' }];
+  for (let i = 0; i < 100; i++) {
+    bigReplay.push({ kind: 'thinking_delta', text: 't' });
+    bigReplay.push({ kind: 'text_delta', text: 'a' });
+  }
+  dom.resetScrollWrites();
+  dom.win.dispatchMessage({ type: 'transcript', entries: bigReplay });
+  assert.equal(dom.getScrollWrites(), 1, `replay must scroll ONCE at the end, got ${dom.getScrollWrites()}`);
+});
+
+test('chat.js: switching conversations mid-turn clears queuedPrompts, and paused queue exposes Send next / edit / Clear controls', () => {
+  const dom = loadChatDom();
+  dom.posted.length = 0;
+
+  // Busy in conversation epoch 1 -> user queues a prompt
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true, conversationEpoch: 1 } });
+  dom.byId.get('input').value = 'Prompt for conv A';
+  dom.byId.get('send').dispatch('click');
+
+  // User switches to conversation epoch 2 (which stops conv A and sends busy: false)
+  dom.posted.length = 0;
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false, conversationEpoch: 2 } });
+  assert.ok(!dom.posted.some((m) => m.type === 'send'), 'switching conversations mid-turn must NEVER auto-send old queued prompt into new conversation');
+  assert.ok(dom.byId.get('queueRow').classList.contains('hidden'), 'queueRow must be cleared on conversation switch');
+
+  // Now simulate Stop in epoch 2 -> queue pauses and exposes Send next / edit / Clear!
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true, conversationEpoch: 2 } });
+  dom.byId.get('input').value = 'Queued first';
+  dom.byId.get('send').dispatch('click');
+  dom.byId.get('input').value = 'Queued second';
+  dom.byId.get('send').dispatch('click');
+
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: true, code: 143 } });
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false, conversationEpoch: 2 } });
+  assert.ok(!dom.posted.some((m) => m.type === 'send'), 'cancelled turn must not auto-send');
+
+  const qRow = dom.byId.get('queueRow');
+  assert.ok(!qRow.classList.contains('hidden'), 'paused queue should remain visible');
+  const buttons = qRow.querySelectorAll('button');
+  const sendNextBtn = buttons.find((b) => b.textContent === 'Send next');
+  const clearBtn = buttons.find((b) => b.textContent === 'Clear');
+  const editFirstBtn = buttons.find((b) => b.className === 'queue-edit');
+  assert.ok(sendNextBtn, 'paused queue must show Send next button');
+  assert.ok(clearBtn, 'paused queue must show Clear button');
+  assert.ok(editFirstBtn, 'queued chip must allow click-to-edit');
+
+  // Clicking Send next sends "Queued first"
+  sendNextBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === 'Queued first'), 'Send next should send first queued item');
+
+  // Clicking Clear empties the remaining queue
+  const clearBtn2 = qRow.querySelectorAll('button').find((b) => b.textContent === 'Clear');
+  clearBtn2.dispatch('click');
+  assert.ok(qRow.classList.contains('hidden'), 'Clear button must empty paused queue');
+});
+
+test('chat.js: settles in-flight tool spinners on Stop, Retry captures failed turn prompt, renders result.errors, adds href+title to links, handles global Escape, respects contextWindowTokens override/-1', () => {
+  const dom = loadChatDom();
+
+  // Turn 1 fails with an in-flight tool spinner
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'First failed prompt' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 'tool-inflight', name: 'Shell', args: { command: 'sleep 99' } } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'result', ok: false, errors: ['Rate limit hit'] } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: true, code: 143 } });
+
+  const toolCard = dom.byId.get('transcript').querySelector('.tool');
+  assert.equal(toolCard.querySelector('.spinner'), null, 'in-flight tool spinner must be removed on Stop');
+  assert.equal(toolCard.querySelector('.toolstate').textContent, 'cancelled');
+  assert.ok(dom.byId.get('transcript').textContent.includes('Rate limit hit'), 'result.errors must be rendered in error card');
+
+  // Turn 2 succeeds with a DIFFERENT prompt
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'Second newer prompt' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'text_delta', text: 'See [Docs](https://x.ai/docs)' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: false, code: 0 } });
+
+  // Clicking Retry on Turn 1's error card MUST fill "First failed prompt", NOT "Second newer prompt"!
+  const retryBtn = dom.byId.get('transcript').querySelector('.retrybtn');
+  assert.ok(retryBtn);
+  retryBtn.dispatch('click');
+  assert.equal(dom.byId.get('input').value, 'First failed prompt', 'Retry must capture the failed turn prompt, not global lastPrompt');
+
+  // Markdown links have real href and title
+  const linkHtml = vm.runInNewContext('md("[Docs](https://x.ai/docs)")', dom.sandbox);
+  assert.ok(linkHtml.includes('href="https://x.ai/docs"'), `link missing href: ${linkHtml}`);
+  assert.ok(linkHtml.includes('title="https://x.ai/docs"'), `link missing title: ${linkHtml}`);
+
+  // Global Escape stops a busy turn even when dispatched on document (focus outside #input)
+  dom.posted.length = 0;
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
+  dom.doc.dispatch('keydown', { key: 'Escape' });
+  assert.ok(dom.posted.some((m) => m.type === 'stop'), 'global Escape on document must stop running turn');
+
+  // contextWindowTokens > 0 overrides cached sessionStats.contextWindow; -1 hides bar
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: {
+      busy: false,
+      contextWindowTokens: 50000,
+      sessionStats: { lastContextTokens: 25000, contextWindow: 256000 },
+    },
+  });
+  assert.ok(!dom.byId.get('ctxbar').classList.contains('hidden'));
+  assert.equal(dom.byId.get('ctxbar').getAttribute('aria-valuenow'), '50', 'positive contextWindowTokens override must beat cached sessionStats.contextWindow');
+
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: {
+      contextWindowTokens: -1,
+      sessionStats: { lastContextTokens: 25000, contextWindow: 256000 },
+    },
+  });
+  assert.ok(dom.byId.get('ctxbar').classList.contains('hidden'), 'contextWindowTokens=-1 must hide ctxbar');
+
+  // #fileCtx updates aria-pressed and shows active filename
+  dom.win.dispatchMessage({ type: 'state', state: { autoIncludeActiveFile: true, activeFileName: 'server.js' } });
+  assert.equal(dom.byId.get('fileCtx').getAttribute('aria-pressed'), 'true');
+  assert.ok(dom.byId.get('fileCtx').textContent.includes('server.js'));
+});
+
+test('settings.js: tests dialog cancel/esc vs confirm outcomes, dirty-form protection, quote-aware extraArgs, CLI default option, unavailable cliVersion, and ARIA tab keyboard nav', () => {
+  const dom = loadSettingsDom();
+  dom.posted.length = 0;
+
+  // Initial state broadcast populates form and keeps CLI default option
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: {
+      auth: 'signed-in',
+      models: ['grok-4.7', 'grok-4.6'],
+      model: 'grok-4.7',
+      configuredModel: '',
+      mode: 'bypassPermissions',
+      executablePath: '/usr/local/bin/grok',
+      extraArgs: ['--system-prompt', 'be concise'],
+      timestamps: 'minimal',
+      maxHistory: 150,
+      cliVersion: '',
+      cliChecked: true,
+    },
+  });
+
+  assert.ok(dom.byId.get('setting-model').innerHTML.includes('value=""'), 'model select must always keep CLI default option');
+  assert.equal(dom.byId.get('setting-model').value, '', 'empty configuredModel selects CLI default');
+  assert.match(dom.byId.get('cli-version').textContent, /unavailable/i, 'cliChecked with empty version must not stay stuck on checking…');
+  assert.equal(dom.byId.get('setting-timestamps').value, 'minimal');
+
+  // User edits executablePath and extraArgs (marking form dirty)
+  dom.byId.get('setting-exepath').value = '~/custom/grok';
+  dom.byId.get('setting-exepath').dispatch('input');
+  dom.byId.get('setting-extraargs').value = '--prompt "hello world" --fast';
+  dom.byId.get('setting-extraargs').dispatch('input');
+
+  // Background state broadcast arrives while user has unsaved edits -> MUST NOT clobber edits!
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: {
+      auth: 'signed-in',
+      models: ['grok-4.7', 'grok-4.6'],
+      executablePath: '/usr/local/bin/grok',
+      extraArgs: [],
+      timestamps: 'off',
+    },
+  });
+  assert.equal(dom.byId.get('setting-exepath').value, '~/custom/grok', 'background state must NOT overwrite unsaved executablePath edit');
+  assert.equal(dom.byId.get('setting-extraargs').value, '--prompt "hello world" --fast', 'background state must NOT overwrite unsaved extraArgs edit');
+
+  // Clicking Save sends quote-parsed extraArgs + timestamps and clears dirty flag
+  dom.posted.length = 0;
+  dom.byId.get('setting-save').dispatch('click');
+  const saveMsg = dom.posted.find((m) => m.type === 'updateSettings');
+  assert.ok(saveMsg);
+  assert.equal(saveMsg.values.executablePath, '~/custom/grok');
+  assert.deepEqual(Array.from(saveMsg.values.extraArgs), ['--prompt', 'hello world', '--fast'], 'quote-aware extraArgs must preserve space-containing arguments');
+  assert.equal(saveMsg.values.timestamps, 'minimal');
+
+  // Dirty protection for maxHistory input too
+  dom.byId.get('setting-maxhistory').value = '42';
+  dom.byId.get('setting-maxhistory').dispatch('input');
+  dom.win.dispatchMessage({ type: 'state', state: { maxHistory: 200 } });
+  assert.equal(dom.byId.get('setting-maxhistory').value, '42', 'background state must NOT clobber unsaved maxHistory edit');
+  dom.posted.length = 0;
+  dom.byId.get('history-save-max').dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'updateSetting' && m.key === 'maxHistory' && m.value === 42));
+
+  // Dialog outcomes: Cancel & Esc ('') must NOT post clearAllHistory; Confirm MUST post clearAllHistory!
+  dom.posted.length = 0;
+  const dlg = dom.byId.get('confirm-clear-dialog');
+  dom.byId.get('history-clear').dispatch('click');
+  assert.equal(dlg.open, true);
+  dlg.close('cancel');
+  assert.ok(!dom.posted.some((m) => m.type === 'clearAllHistory'), 'dialog cancel must NOT clear history');
+
+  dom.byId.get('history-clear').dispatch('click');
+  dlg.close(''); // Esc dismissal
+  assert.ok(!dom.posted.some((m) => m.type === 'clearAllHistory'), 'dialog Esc dismissal must NOT clear history');
+
+  dom.byId.get('history-clear').dispatch('click');
+  dlg.close('confirm');
+  assert.ok(dom.posted.some((m) => m.type === 'clearAllHistory'), 'dialog confirm MUST post clearAllHistory');
+  assert.equal(dlg.returnValue, '', 'dialog returnValue must be reset after close');
+
+  // ARIA tablist keyboard navigation (ArrowRight moves from general -> auth, End -> about, Home -> general)
+  const tabGeneral = dom.byId.get('tabbtn-general');
+  const tabAuth = dom.byId.get('tabbtn-auth');
+  const tabAbout = dom.byId.get('tabbtn-about');
+  assert.equal(tabGeneral.getAttribute('aria-selected'), 'true');
+  assert.equal(tabGeneral.getAttribute('tabindex'), '0');
+  assert.equal(tabAuth.getAttribute('tabindex'), '-1');
+
+  tabGeneral.dispatch('keydown', { key: 'ArrowRight' });
+  assert.equal(tabAuth.getAttribute('aria-selected'), 'true');
+  assert.equal(tabAuth.getAttribute('tabindex'), '0');
+  assert.equal(tabGeneral.getAttribute('aria-selected'), 'false');
+
+  tabAuth.dispatch('keydown', { key: 'End' });
+  assert.equal(tabAbout.getAttribute('aria-selected'), 'true');
+  tabAbout.dispatch('keydown', { key: 'Home' });
+  assert.equal(tabGeneral.getAttribute('aria-selected'), 'true');
+});
+
+test('chat.js: statsLabel matches contextWindowTokens override, native dialog close restores focus, paused queue hides on busy=true, result.ok=false preserves srStatus error, retryPrompt overrides lastPrompt, and replay settles crashed tool spinners', () => {
+  const dom = loadChatDom();
+
+  // 1. statsLabel and ctxbar agree under contextWindowTokens override (50k vs stale 256k -> both 50%)
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: {
+      busy: false,
+      contextWindowTokens: 50000,
+      sessionStats: { turnCount: 1, inputTokens: 1000, outputTokens: 100, lastContextTokens: 25000, contextWindow: 256000, contextUsedPercent: 9.8 },
+    },
+  });
+  assert.ok(dom.byId.get('statsLabel').textContent.includes('ctx 50%'), `statsLabel must reflect override 50%, got: ${dom.byId.get('statsLabel').textContent}`);
+
+  // 2. Native <dialog class="history-panel"> close event restores focus to trigger button
+  const histBtn = dom.byId.get('history');
+  histBtn.focus();
+  histBtn.dispatch('click');
+  const histDialog = dom.body.querySelector('.history-panel');
+  assert.ok(histDialog && histDialog.open);
+  dom.doc.activeElement = histDialog.querySelector('.history-search');
+  histDialog.close(''); // simulates browser native Esc dismissal
+  assert.equal(dom.doc.activeElement, histBtn, 'native dialog close must restore focus to previousFocusEl');
+
+  // 3. Paused queue hides paused controls when a new turn starts (busy: false -> true)
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true, conversationEpoch: 1 } });
+  dom.byId.get('input').value = 'Queued msg';
+  dom.byId.get('send').dispatch('click');
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: true, code: 143 } });
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false, conversationEpoch: 1 } });
+  assert.ok(dom.byId.get('queueRow').textContent.includes('Queue paused:'));
+  // Manual turn starts -> busy becomes true -> Queue paused controls must disappear!
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true, conversationEpoch: 1 } });
+  assert.ok(!dom.byId.get('queueRow').textContent.includes('Queue paused:'), 'Queue paused label must disappear once a turn is running again');
+
+  // 4. result.ok=false uses role="alert" on live error card (no double live alert in #srStatus),
+  //    and turn_end(code:0) after result.ok=false must NOT announce "Response finished."
+  dom.byId.get('srStatus').textContent = '';
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'Previous ok prompt' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'result', ok: false, errors: ['Quota exceeded'] } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: false, code: 0 } });
+  const liveErrCards = dom.byId.get('transcript').querySelectorAll('.errorcard');
+  const quotaCard = liveErrCards[liveErrCards.length - 1];
+  assert.ok(quotaCard && quotaCard.getAttribute('role') === 'alert' && quotaCard.textContent.includes('Quota exceeded'), 'live error card must have role=alert');
+  assert.equal(dom.byId.get('srStatus').textContent, '', 'must not duplicate live error into #srStatus or falsely announce Response finished.');
+
+  // 5. turn_error with explicit retryPrompt restores the failed prompt (not previous turn prompt!)
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_error', message: 'HTTP 500', retryPrompt: 'Unsent new prompt' } });
+  const retryBtns = dom.byId.get('transcript').querySelectorAll('.retrybtn');
+  retryBtns[retryBtns.length - 1].dispatch('click');
+  assert.equal(dom.byId.get('input').value, 'Unsent new prompt', 'retryPrompt must override previous turn prompt');
+
+  // 6. Replaying a transcript with an orphaned in-flight tool when !state.busy settles spinner
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  dom.win.dispatchMessage({
+    type: 'transcript',
+    entries: [
+      { kind: 'turn_start', prompt: 'Crashed turn' },
+      { kind: 'tool_start', id: 'orphan-tool', name: 'Shell', args: { command: 'ls' } },
+    ],
+  });
+  const orphanCard = dom.byId.get('transcript').querySelector('.tool');
+  assert.equal(orphanCard.querySelector('.spinner'), null, 'replayed orphaned tool must settle spinner when not busy');
+  assert.equal(orphanCard.querySelector('.toolstate').textContent, 'interrupted');
+});
+
+test('settings.js: unchanged state broadcasts preserve select DOM (do not close dropdowns) and settingsResult surfaces validation rejections', () => {
+  const dom = loadSettingsDom();
+  const modelSel = dom.byId.get('setting-model');
+  const modeSel = dom.byId.get('setting-mode');
+
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: { models: ['grok-4.7'], model: 'grok-4.7', configuredModel: '', mode: 'plan' },
+  });
+  let modelHtmlWrites = 0;
+  let modeHtmlWrites = 0;
+  const origModelDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(modelSel), 'innerHTML');
+  Object.defineProperty(modelSel, 'innerHTML', {
+    get() { return origModelDesc.get.call(this); },
+    set(v) { modelHtmlWrites++; origModelDesc.set.call(this, v); },
+  });
+  Object.defineProperty(modeSel, 'innerHTML', {
+    get() { return origModelDesc.get.call(this); },
+    set(v) { modeHtmlWrites++; origModelDesc.set.call(this, v); },
+  });
+
+  // Repeated background state with same models/mode must NOT overwrite select innerHTML
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: { models: ['grok-4.7'], model: 'grok-4.7', configuredModel: '', mode: 'plan', busy: true },
+  });
+  assert.equal(modelHtmlWrites, 0, 'unchanged models must not rebuild #setting-model innerHTML');
+  assert.equal(modeHtmlWrites, 0, 'unchanged mode must not rebuild #setting-mode innerHTML');
+
+  // settingsResult(ok: false) shows persistent role="alert" rejection notice and keeps generalDirty true until ok: true!
+  dom.byId.get('setting-exepath').value = '/bad\npath';
+  dom.byId.get('setting-exepath').dispatch('input');
+  dom.byId.get('setting-save').dispatch('click');
+  dom.win.dispatchMessage({ type: 'settingsResult', ok: false, rejected: ['compactModel'] });
+  const errEl = dom.byId.get('setting-error');
+  assert.equal(errEl.getAttribute('role'), 'alert');
+  assert.ok(!errEl.classList.contains('hidden') && /Rejected invalid value.*compactModel/.test(errEl.textContent));
+  // Background state must STILL not clobber edits because generalDirty remained true on failure!
+  dom.win.dispatchMessage({ type: 'state', state: { executablePath: '/old/grok' } });
+  assert.equal(dom.byId.get('setting-exepath').value, '/bad\npath', 'generalDirty must remain true after settingsResult(ok:false)');
+
+  // Now ok: true clears dirty flag and hides error
+  dom.win.dispatchMessage({ type: 'settingsResult', ok: true, rejected: [] });
+  assert.ok(errEl.classList.contains('hidden'));
+  assert.ok(dom.byId.get('setting-dirty').classList.contains('hidden'));
+
+  // Auth Sign out shows immediate feedback before server round-trip
+  dom.byId.get('auth-signout').dispatch('click');
+  assert.match(dom.byId.get('auth-status').textContent, /signing out/i);
+});
+
+test('chat.js: v0.8.0 security, perf, a11y, history confirmation/focus, live timestamps, and delta replay', () => {
+  // 1. Cross-origin postMessage rejected in http/https web mode
+  const webDom = loadChatDom({
+    location: { protocol: 'https:', origin: 'https://myhost.ts.net' },
+  });
+  webDom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'legit' } }, { origin: 'https://myhost.ts.net', source: webDom.win });
+  assert.ok(webDom.byId.get('transcript').textContent.includes('legit'));
+  webDom.win.dispatchMessage({ type: 'clear' }, { origin: 'https://evil.example', source: {} });
+  assert.ok(webDom.byId.get('transcript').textContent.includes('legit'), 'cross-origin MessageEvent must be rejected in web mode');
+
+  // 2. sendPending prevents double-send drops; untrusted workspace preserves draft
+  const dom = loadChatDom({ deferredRaf: true });
+  dom.posted.length = 0;
+  dom.byId.get('input').value = 'First message';
+  dom.byId.get('send').dispatch('click');
+  dom.byId.get('input').value = 'Rapid second message';
+  dom.byId.get('send').dispatch('click');
+  assert.equal(dom.posted.filter((m) => m.type === 'send').length, 1, 'second rapid click before busy=true must queue instead of double-sending');
+  assert.ok(!dom.byId.get('queueRow').classList.contains('hidden'), 'rapid second prompt must appear in queue');
+
+  dom.win.dispatchMessage({ type: 'state', state: { trusted: false, busy: false } });
+  assert.ok(!dom.byId.get('untrustedBanner').classList.contains('hidden'));
+  dom.byId.get('input').value = 'Keep my draft';
+  dom.byId.get('send').dispatch('click');
+  assert.equal(dom.byId.get('input').value, 'Keep my draft', 'untrusted send must NOT wipe composer draft');
+
+  // 3. Linear link regex handles 5000 `[` chars without backtracking stall
+  const t0 = Date.now();
+  vm.runInNewContext('md("[".repeat(5000))', dom.sandbox);
+  assert.ok(Date.now() - t0 < 200, 'inline() link regex must be linear on pathological `[` input');
+
+  // 4. Replay defers md(), never sets role="alert" on replayed errors, and renders visually-hidden You:/Grok: labels
+  dom.win.dispatchMessage({ type: 'state', state: { trusted: true, busy: false, timestamps: 'off' } });
+  const replayEntries = [
+    { kind: 'turn_start', prompt: 'Replay prompt', timestamp: '2026-06-01T12:34:56.000Z' },
+    { kind: 'text_delta', text: 'Part A ' },
+    { kind: 'text_delta', text: 'Part B' },
+    { kind: 'turn_error', message: 'Historical error' },
+    { kind: 'result', ok: false, errors: ['Not logged in'] },
+  ];
+  dom.win.dispatchMessage({ type: 'transcript', entries: replayEntries });
+  const tText = dom.byId.get('transcript').textContent;
+  assert.ok(tText.includes('You: '), 'user bubble must include visually-hidden You: speaker label');
+  assert.ok(tText.includes('Grok: '), 'assistant block must include visually-hidden Grok: speaker label');
+  for (const ec of dom.byId.get('transcript').querySelectorAll('.errorcard')) {
+    assert.equal(ec.getAttribute('role'), undefined, 'replayed errors must NOT have role="alert"');
+  }
+
+  // Signed-out result.ok=false renders Sign in button
+  const signInBtn = dom.byId.get('transcript').querySelectorAll('button').find((b) => b.textContent === 'Sign in');
+  assert.ok(signInBtn, 'signed-out result.ok=false must offer Sign in action button');
+
+  // 5. Live /timestamps reconciliation updates already-rendered turns
+  assert.equal(dom.byId.get('transcript').querySelector('.turn-time'), null);
+  dom.win.dispatchMessage({ type: 'state', state: { timestamps: 'on' } });
+  assert.ok(dom.byId.get('transcript').querySelector('.turn-time'), 'switching timestamps to on must reconcile existing turns live');
+  dom.win.dispatchMessage({ type: 'state', state: { timestamps: 'off' } });
+  assert.equal(dom.byId.get('transcript').querySelector('.turn-time'), null, 'switching timestamps to off must remove .turn-time');
+
+  // 6. Combobox ARIA + slash item IDs
+  const input = dom.byId.get('input');
+  assert.equal(input.getAttribute('role'), 'combobox');
+  input.value = '/mo';
+  input.dispatch('input');
+  assert.equal(input.getAttribute('aria-expanded'), 'true');
+  assert.equal(input.getAttribute('aria-activedescendant'), 'slash-opt-0');
+  input.value = '';
+  input.dispatch('input');
+  assert.equal(input.getAttribute('aria-expanded'), 'false');
+
+  // 7. addNotice announces via rAF-delayed srStatus so repeated notices re-announce
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'addNotice', text: 'Same notice' } });
+  assert.equal(dom.byId.get('srStatus').textContent, '', 'announce must clear srStatus synchronously before rAF');
+  dom.flushRaf();
+  assert.equal(dom.byId.get('srStatus').textContent, 'Same notice');
+
+  // 8. History: conversation-specific aria-labels, inline Delete confirmation, and focus restoration
+  dom.byId.get('history').dispatch('click');
+  dom.win.dispatchMessage({
+    type: 'history',
+    entries: [
+      { id: 'c1', title: 'Alpha Chat', preview: 'hello', updatedAt: new Date().toISOString(), pinned: false },
+      { id: 'c2', title: 'Beta Chat', preview: 'world', updatedAt: new Date().toISOString(), pinned: false },
+    ],
+  });
+  const histDialog = dom.body.querySelector('.history-panel');
+  const openAlpha = histDialog.querySelectorAll('.history-load')[0];
+  assert.equal(openAlpha.getAttribute('aria-label'), 'Open Alpha Chat');
+  const delAlpha = histDialog.querySelectorAll('.history-del')[0];
+  assert.equal(delAlpha.getAttribute('aria-label'), 'Delete Alpha Chat');
+  dom.posted.length = 0;
+  delAlpha.dispatch('click');
+  // First click MUST NOT immediately post deleteHistory — must show Confirm delete + Cancel!
+  assert.ok(!dom.posted.some((m) => m.type === 'deleteHistory'), 'first Delete click must require confirmation');
+  const confirmDel = histDialog.querySelector('.history-confirm');
+  assert.ok(confirmDel && confirmDel.textContent === 'Confirm delete');
+  confirmDel.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'deleteHistory' && m.id === 'c1'), 'Confirm delete must post deleteHistory');
+  assert.equal(dom.doc.activeElement && dom.doc.activeElement.getAttribute('aria-label'), 'Open Beta Chat', 'focus must restore to next row after delete');
+
+  // 9. Delta message appends without clearing existing transcript, and 50-delta replay calls md() ONCE (not 50 times!)
+  const beforeTurns = dom.byId.get('transcript').querySelectorAll('.turn').length;
+  dom.win.dispatchMessage({
+    type: 'delta',
+    events: [
+      { kind: 'turn_start', prompt: 'Delta appended turn' },
+      { kind: 'text_delta', text: 'Delta answer' },
+    ],
+  });
+  assert.equal(dom.byId.get('transcript').querySelectorAll('.turn').length, beforeTurns + 1);
+  const textEls = dom.byId.get('transcript').querySelectorAll('.text');
+  assert.ok(textEls.some((el) => el.innerHTML.includes('Delta answer')));
+
+  // Verify deferred md() during transcript replay (50 deltas -> 1 md() call, not 50)
+  vm.runInNewContext('var __origMd = md; var __mdCalls = 0; md = function (s) { __mdCalls++; return __origMd(s); };', dom.sandbox);
+  const fiftyDeltas = [{ kind: 'turn_start', prompt: 'Perf test' }]
+    .concat(Array.from({ length: 50 }, (_, i) => ({ kind: 'text_delta', text: `w${i} ` })));
+  dom.win.dispatchMessage({ type: 'transcript', entries: fiftyDeltas });
+  assert.equal(vm.runInNewContext('__mdCalls', dom.sandbox), 1, '50 text_delta replay must call md() ONCE on flush, not per delta');
+
+  // 10. Closing History <dialog> via native close clears search debounce timer so it never re-opens 120ms later!
+  dom.byId.get('history').dispatch('click');
+  const searchEl = histDialog.querySelector('.history-search');
+  searchEl.value = 'alpha';
+  searchEl.dispatch('input');
+  histDialog.close(''); // native Escape before 120ms debounce fires
+  assert.equal(histDialog.open, false);
+});
+
+test('chat.js: native history dialog close cancels search debounce timer without reopening', async () => {
+  const dom = loadChatDom();
+  dom.byId.get('history').dispatch('click');
+  dom.win.dispatchMessage({
+    type: 'history',
+    entries: [{ id: 'c1', title: 'Alpha', preview: 'hi', updatedAt: new Date().toISOString() }],
+  });
+  const histDialog = dom.body.querySelector('.history-panel');
+  const searchEl = histDialog.querySelector('.history-search');
+  searchEl.value = 'alp';
+  searchEl.dispatch('input');
+  histDialog.close('');
+  assert.equal(histDialog.open, false);
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(histDialog.open, false, 'debounced search timer must not reopen closed history dialog');
+});
+
+test('HTML contract: getWebviewHtml, getSettingsHtml, and web/public/index.html expose expected IDs, dialogs, headings, and PWA meta', () => {
+  const { loadExtensionHarness } = require('./helpers');
+  const h = loadExtensionHarness();
+  try {
+    const fakeWebview = { cspSource: 'vscode-resource:', asWebviewUri: (u) => u.path || String(u) };
+    const chatHtml = h.ext._internal.getWebviewHtml(fakeWebview);
+    const settingsHtml = h.ext._internal.getSettingsHtml(fakeWebview);
+    const webHtml = fs.readFileSync(path.join(ROOT, 'web/public/index.html'), 'utf8');
+
+    for (const id of ['authDot', 'modelSelect', 'modeSelect', 'newChat', 'history', 'settings', 'transcript', 'srStatus', 'cwdLabel', 'statsLabel', 'sessionLabel', 'fileCtx', 'ctxbar', 'ctxbarfill', 'ctxbarlabel', 'queueRow', 'input', 'send', 'stop', 'hint', 'untrustedBanner', 'manageTrustBtn']) {
+      assert.ok(chatHtml.includes(`id="${id}"`), `getWebviewHtml missing id="${id}"`);
+    }
+    assert.ok(chatHtml.includes('<h1 class="title">Grok Build</h1>'));
+    assert.ok(chatHtml.includes('role="img"'));
+    assert.ok(chatHtml.includes('role="combobox"'));
+    assert.ok(chatHtml.includes('viewport-fit=cover'));
+
+    for (const id of ['back', 'tabbtn-general', 'tabbtn-auth', 'tabbtn-history', 'tabbtn-about', 'tab-general', 'tab-auth', 'tab-history', 'tab-about', 'setting-model', 'setting-mode', 'setting-showthinking', 'setting-exepath', 'setting-extraargs', 'setting-includefile', 'setting-ctxwindow', 'setting-compactmodel', 'setting-streampartial', 'setting-effort', 'setting-timestamps', 'setting-save', 'setting-dirty', 'setting-error', 'auth-status', 'auth-signin', 'auth-signout', 'auth-refresh', 'setting-maxhistory', 'history-save-max', 'history-list', 'history-clear', 'history-list-out', 'confirm-clear-dialog', 'cli-version']) {
+      assert.ok(settingsHtml.includes(`id="${id}"`), `getSettingsHtml missing id="${id}"`);
+    }
+    assert.ok(settingsHtml.includes('<h1 class="title">Grok Settings</h1>'));
+    assert.ok(settingsHtml.includes('<h2>General</h2>') && !settingsHtml.includes('<h3>'));
+    assert.ok(settingsHtml.includes('extra-args.js'));
+
+    for (const id of ['authDot', 'modelSelect', 'modeSelect', 'newChat', 'history', 'alertsBtn', 'signIn', 'settings', 'transcript', 'srStatus', 'cwdLabel', 'statsLabel', 'sessionLabel', 'ctxbar', 'queueRow', 'input', 'send', 'stop', 'hint', 'pairDialog', 'pairTokenInput', 'pairSubmit', 'pairError']) {
+      assert.ok(webHtml.includes(`id="${id}"`), `web/public/index.html missing id="${id}"`);
+    }
+    assert.ok(webHtml.includes('viewport-fit=cover'));
+    assert.ok(webHtml.includes('rel="manifest" href="/manifest.json"'));
+    assert.ok(webHtml.includes('rel="apple-touch-icon"'));
+    assert.ok(webHtml.includes('apple-mobile-web-app-capable'));
+  } finally {
+    h.cleanup();
+  }
+});

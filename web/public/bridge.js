@@ -1,0 +1,573 @@
+// Bridges the webview chat client (media/chat.js) onto the local / Tailscale
+// web server & iPhone PWA shell:
+// - Cookie-persistence probe (HttpOnly grok_sid + X-Grok-CSRF vs. per-tab
+//   sessionStorage token fallback for cross-site VS Code Simple Browser)
+// - Inline pairing dialog on cold PWA load (401)
+// - Private in-page message delivery (no spoofable window.postMessage)
+// - Delta SSE catch-up (`?after=<bootId>:<epoch>:<seq>`) + iOS foreground reconnect
+// - Markdown Blob download + Service Worker + user-gesture Web Push opt-in
+(function () {
+  const params = new URLSearchParams(typeof location !== 'undefined' ? (location.search || '') : '');
+  const initialQueryToken = params.get('t') || '';
+  const initialAction = params.get('action') || '';
+  const TAB_TOKEN_KEY = 'grokTabToken';
+
+  let tabToken = initialQueryToken;
+  if (!tabToken) {
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+        tabToken = sessionStorage.getItem(TAB_TOKEN_KEY) || '';
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  // Always strip `?t=` from the visible URL bar immediately.
+  if (initialQueryToken && typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
+    try {
+      const cleanParams = new URLSearchParams(location.search || '');
+      cleanParams.delete('t');
+      const qs = cleanParams.toString();
+      const nextUrl = (location.pathname || '/') + (qs ? '?' + qs : '') + (location.hash || '');
+      history.replaceState(null, '', nextUrl);
+    } catch (_) { /* ignore */ }
+  }
+
+  let useCookieAuth = false;
+  let csrfToken = '';
+  let source = null;
+  let lastEventId = '';
+  let disconnectedNotified = false;
+  let hadConnected = false;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+  let authReady = false;
+  let bootPromise = null;
+  let pendingNewChat = initialAction === 'new';
+  let swRegistration = null;
+  let pushEnabled = false;
+  let pushPublicKey = '';
+  let alertsBtnWired = false;
+  const privateListeners = new Set();
+
+  function readCookie(name) {
+    if (typeof document === 'undefined' || !document || typeof document.cookie !== 'string') return '';
+    const prefix = name + '=';
+    for (const part of document.cookie.split(';')) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) {
+        try { return decodeURIComponent(trimmed.slice(prefix.length)); } catch (_) { return trimmed.slice(prefix.length); }
+      }
+    }
+    return '';
+  }
+
+  function deliver(msg) {
+    if (msg && msg.type === 'downloadMarkdown') {
+      triggerMarkdownDownload(msg);
+      return;
+    }
+    if (privateListeners.size > 0) {
+      for (const fn of privateListeners) {
+        try { fn(msg); } catch (_) { /* ignore */ }
+      }
+      return;
+    }
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof MessageEvent === 'function') {
+      window.dispatchEvent(new MessageEvent('message', { data: msg }));
+    }
+  }
+
+  function dispatchNotice(text) {
+    deliver({ type: 'event', event: { kind: 'addNotice', text } });
+  }
+
+  function triggerMarkdownDownload(msg) {
+    if (typeof document === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      dispatchNotice(`Export ready: ${msg.filename || 'conversation.md'}`);
+      return;
+    }
+    try {
+      const blob = new Blob([String(msg.content || '')], { type: 'text/markdown;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = msg.filename || 'conversation.md';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => { try { URL.revokeObjectURL(blobUrl); } catch (_) { /* ignore */ } }, 5000);
+      dispatchNotice(`Downloaded ${a.download}`);
+    } catch (_) {
+      dispatchNotice('Could not download Markdown export in this browser.');
+    }
+  }
+
+  function buildAuthHeaders(extra) {
+    const headers = Object.assign({}, extra || {});
+    if (useCookieAuth) {
+      const csrf = csrfToken || readCookie('grok_csrf');
+      if (csrf) headers['X-Grok-CSRF'] = csrf;
+    } else if (tabToken) {
+      headers['X-Grok-Token'] = tabToken;
+    }
+    return headers;
+  }
+
+  function authUrl(basePath) {
+    const qs = [];
+    if (!useCookieAuth && tabToken) qs.push('t=' + encodeURIComponent(tabToken));
+    if (basePath === '/api/events' && lastEventId) qs.push('after=' + encodeURIComponent(lastEventId));
+    return qs.length ? `${basePath}?${qs.join('&')}` : basePath;
+  }
+
+  function showPairDialog(errText) {
+    if (typeof document === 'undefined' || !document) return;
+    const dlg = document.getElementById('pairDialog');
+    if (!dlg) return;
+    const errEl = document.getElementById('pairError');
+    if (errEl) {
+      if (errText) {
+        errEl.textContent = errText;
+        errEl.classList.remove('hidden');
+      } else {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+      }
+    }
+    if (dlg.classList && typeof dlg.classList.remove === 'function') {
+      dlg.classList.remove('hidden');
+    }
+    if (!dlg.open) {
+      if (typeof dlg.showModal === 'function') {
+        try { dlg.showModal(); } catch (_) { /* fallback uses visible element */ }
+      }
+    }
+    const inp = document.getElementById('pairTokenInput');
+    if (inp && typeof inp.focus === 'function') inp.focus();
+  }
+
+  function hidePairDialog() {
+    if (typeof document === 'undefined' || !document) return;
+    const dlg = document.getElementById('pairDialog');
+    if (!dlg) return;
+    if (typeof dlg.close === 'function' && dlg.open) {
+      try { dlg.close(); } catch (_) { /* ignore */ }
+    }
+    dlg.classList.add('hidden');
+  }
+
+  async function parseErrorDetail(res, fallback) {
+    if (res && typeof res.json === 'function') {
+      try {
+        const body = await res.json();
+        if (body && typeof body.error === 'string' && body.error.trim()) {
+          return body.error.trim();
+        }
+      } catch (_) { /* ignore */ }
+    }
+    return fallback;
+  }
+
+  async function authenticateWithToken(candidateToken) {
+    let authRes;
+    try {
+      authRes = await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: candidateToken }),
+      });
+    } catch (_) {
+      // Network error or test stub without /api/auth — fall back to token mode.
+      useCookieAuth = false;
+      tabToken = candidateToken;
+      return { ok: true, fallback: true };
+    }
+
+    if (!authRes || !authRes.ok) {
+      const status = authRes ? authRes.status : 0;
+      if (status === 401 || status === 403 || status === 429) {
+        const detail = await parseErrorDetail(authRes, status === 429 ? 'Too many attempts — wait a minute.' : 'Invalid access token.');
+        return { ok: false, status, error: detail };
+      }
+      // Unexpected 5xx or minimal unit-test mock: keep token fallback.
+      useCookieAuth = false;
+      tabToken = candidateToken;
+      return { ok: true, fallback: true };
+    }
+
+    let authJson = {};
+    if (typeof authRes.json === 'function') {
+      try { authJson = await authRes.json(); } catch (_) { authJson = {}; }
+    }
+    csrfToken = (authJson && authJson.csrfToken) || readCookie('grok_csrf') || '';
+
+    // Cookie-persistence probe: verify whether HttpOnly grok_sid persisted
+    // (fails inside cross-site VS Code Simple Browser iframes).
+    try {
+      const probe = await fetch('/api/auth/session', {
+        method: 'GET',
+        credentials: 'same-origin',
+      });
+      if (probe && probe.ok) {
+        useCookieAuth = true;
+        tabToken = '';
+        try {
+          if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+            sessionStorage.removeItem(TAB_TOKEN_KEY);
+          }
+        } catch (_) { /* ignore */ }
+        if (typeof probe.json === 'function') {
+          try {
+            const pJson = await probe.json();
+            if (pJson && pJson.csrfToken) csrfToken = pJson.csrfToken;
+          } catch (_) { /* ignore */ }
+        }
+        return { ok: true, mode: 'cookie' };
+      }
+    } catch (_) { /* fall through to token mode */ }
+
+    // Cross-site iframe dropped SameSite=Strict cookie: retain per-tab token in sessionStorage.
+    useCookieAuth = false;
+    tabToken = candidateToken;
+    try {
+      if (typeof sessionStorage !== 'undefined' && sessionStorage) {
+        sessionStorage.setItem(TAB_TOKEN_KEY, candidateToken);
+      }
+    } catch (_) { /* ignore */ }
+    return { ok: true, mode: 'token' };
+  }
+
+  async function probeExistingSession() {
+    try {
+      const res = await fetch('/api/auth/session', {
+        method: 'GET',
+        credentials: 'same-origin',
+      });
+      if (res && res.ok) {
+        useCookieAuth = true;
+        if (typeof res.json === 'function') {
+          try {
+            const data = await res.json();
+            if (data && data.csrfToken) csrfToken = data.csrfToken;
+          } catch (_) { /* ignore */ }
+        }
+        if (!csrfToken) csrfToken = readCookie('grok_csrf');
+        return true;
+      }
+    } catch (_) { /* ignore */ }
+    return false;
+  }
+
+  function closeSource() {
+    if (source) {
+      try { source.close(); } catch (_) { /* ignore */ }
+      source = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer) return;
+    const delay = Math.min(15000, 1000 * Math.pow(2, Math.min(reconnectAttempt, 4)));
+    reconnectAttempt++;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
+  function connect() {
+    if (source) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    source = new EventSource(authUrl('/api/events'));
+    source.onopen = () => {
+      reconnectAttempt = 0;
+      if (hadConnected && disconnectedNotified) {
+        dispatchNotice('Reconnected to local Grok web server.');
+      }
+      hadConnected = true;
+      disconnectedNotified = false;
+      if (pendingNewChat) {
+        pendingNewChat = false;
+        sendPostMessage({ type: 'newChat' });
+      }
+    };
+    source.onerror = () => {
+      // Reset stuck busy state on disconnect without triggering queued prompt auto-dequeue;
+      // server will push authoritative state on reconnect.
+      deliver({ type: 'state', state: { busy: false, _disconnected: true } });
+      const closed = Boolean(source && typeof source.readyState === 'number' && source.readyState === 2);
+      if (!disconnectedNotified) {
+        disconnectedNotified = true;
+        dispatchNotice(closed
+          ? 'Connection to local Grok web server closed — checking session and reconnecting…'
+          : 'Disconnected from local Grok web server — attempting to reconnect…');
+      }
+      if (closed) {
+        closeSource();
+        if (typeof fetch === 'function') {
+          fetch('/api/auth/session', {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: buildAuthHeaders(),
+          }).then((res) => {
+            if (res && (res.status === 401 || res.status === 403)) {
+              authReady = false;
+              showPairDialog('Session expired — enter your access token to reconnect.');
+            } else {
+              scheduleReconnect();
+            }
+          }).catch(() => scheduleReconnect());
+        } else {
+          scheduleReconnect();
+        }
+      }
+    };
+    source.onmessage = (e) => {
+      if (e && typeof e.lastEventId === 'string' && e.lastEventId) {
+        lastEventId = e.lastEventId;
+      }
+      let msg;
+      try { msg = JSON.parse(e.data); } catch (_) { return; }
+      deliver(msg);
+    };
+  }
+
+  function reconnectNow() {
+    if (!authReady) return;
+    closeSource();
+    reconnectAttempt = 0;
+    connect();
+  }
+
+  async function sendPostMessage(msg) {
+    if (msg && msg.type === 'openExternal' && /^https?:\/\//i.test(msg.href || '')) {
+      window.open(msg.href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    // SSE `/api/events` handles initial state + transcript sync; skip chat.js's
+    // synchronous boot-time `ready` ping so it never races ahead of cookie/CSRF init.
+    if (msg && msg.type === 'ready') return;
+    if (bootPromise && !authReady) {
+      try { await bootPromise; } catch (_) { /* ignore */ }
+    }
+    try {
+      const res = await fetch('/api/message', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(msg),
+      });
+      if (!res.ok) {
+        const fallback = `Request failed (HTTP ${res.status}). Check your token or local server.`;
+        const detail = await parseErrorDetail(res, fallback);
+        if (res.status === 401 || res.status === 403) {
+          authReady = false;
+          showPairDialog(detail);
+        }
+        if (msg && msg.type === 'send') {
+          deliver({ type: 'event', event: { kind: 'turn_error', message: detail, retryPrompt: msg.text } });
+        } else {
+          dispatchNotice(detail);
+        }
+        return;
+      }
+      if (typeof res.json === 'function') {
+        try {
+          const data = await res.json();
+          if (data && data.clientAction) {
+            deliver(data.clientAction);
+          }
+        } catch (_) { /* ignore empty/non-json ok body */ }
+      }
+    } catch (_) {
+      const detail = 'Could not reach the local Grok web server. Make sure `npm run web` is still running.';
+      if (msg && msg.type === 'send') {
+        deliver({ type: 'event', event: { kind: 'turn_error', message: detail, retryPrompt: msg.text } });
+      } else {
+        dispatchNotice(detail);
+      }
+    }
+  }
+
+  // ---- Service Worker & Web Push ("Enable Alerts") ----
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(base64);
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  async function initPushUi() {
+    if (typeof document === 'undefined' || typeof navigator === 'undefined') return;
+    if ('serviceWorker' in navigator && typeof navigator.serviceWorker.register === 'function') {
+      try {
+        swRegistration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+      } catch (_) { swRegistration = null; }
+    }
+    const btn = document.getElementById('alertsBtn');
+    if (!btn || !swRegistration || !('PushManager' in window) || typeof Notification === 'undefined') return;
+    try {
+      const res = await fetch('/api/push/vapid-public-key', {
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(),
+      });
+      if (!res || !res.ok) return;
+      const data = await res.json();
+      if (!data || !data.enabled || !data.publicKey) return;
+      pushEnabled = true;
+      pushPublicKey = data.publicKey;
+      const existing = await swRegistration.pushManager.getSubscription();
+      updateAlertsButton(btn, Boolean(existing));
+      btn.classList.remove('hidden');
+      if (!alertsBtnWired) {
+        alertsBtnWired = true;
+        btn.addEventListener('click', () => togglePushSubscription(btn));
+      }
+    } catch (_) { /* push optional */ }
+  }
+
+  function updateAlertsButton(btn, subscribed) {
+    btn.title = subscribed ? 'Alerts enabled (click to disable)' : 'Enable Alerts';
+    btn.setAttribute('aria-label', subscribed ? 'Disable Alerts' : 'Enable Alerts');
+    btn.setAttribute('aria-pressed', subscribed ? 'true' : 'false');
+    btn.textContent = subscribed ? '🔔' : '🔕';
+  }
+
+  async function togglePushSubscription(btn) {
+    if (!pushEnabled || !swRegistration) return;
+    try {
+      const existing = await swRegistration.pushManager.getSubscription();
+      if (existing) {
+        const endpoint = existing.endpoint;
+        await existing.unsubscribe();
+        await fetch('/api/push/subscribe', {
+          method: 'DELETE',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ endpoint }),
+        });
+        updateAlertsButton(btn, false);
+        dispatchNotice('Push alerts disabled.');
+        return;
+      }
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') {
+        dispatchNotice('Notification permission was not granted.');
+        return;
+      }
+      const sub = await swRegistration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(pushPublicKey),
+      });
+      const res = await fetch('/api/push/subscribe', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(sub.toJSON ? sub.toJSON() : sub),
+      });
+      if (!res.ok) {
+        const detail = await parseErrorDetail(res, `Failed to enable alerts (HTTP ${res.status}).`);
+        dispatchNotice(detail);
+        return;
+      }
+      updateAlertsButton(btn, true);
+      dispatchNotice('Push alerts enabled for completed turns.');
+    } catch (err) {
+      dispatchNotice(`Could not update push alerts: ${(err && err.message) || String(err)}`);
+    }
+  }
+
+  function wirePairDialog() {
+    if (typeof document === 'undefined' || !document) return;
+    const submitBtn = document.getElementById('pairSubmit');
+    const tokenInput = document.getElementById('pairTokenInput');
+    if (!submitBtn || !tokenInput) return;
+    const doPair = async () => {
+      const val = String(tokenInput.value || '').trim();
+      if (!val) {
+        showPairDialog('Please enter your access token.');
+        return;
+      }
+      const res = await authenticateWithToken(val);
+      if (!res.ok) {
+        showPairDialog(res.error || 'Authentication failed.');
+        return;
+      }
+      tokenInput.value = '';
+      hidePairDialog();
+      authReady = true;
+      closeSource();
+      connect();
+      initPushUi().catch(() => {});
+    };
+    submitBtn.addEventListener('click', doPair);
+    tokenInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        doPair();
+      }
+    });
+  }
+
+  function wireForegroundReconnect() {
+    if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') reconnectNow();
+      });
+    }
+    if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
+      window.addEventListener('pageshow', (e) => {
+        if (!e || e.persisted || !source || source.readyState !== 1) reconnectNow();
+      });
+      window.addEventListener('online', () => reconnectNow());
+    }
+  }
+
+  async function boot() {
+    wirePairDialog();
+    wireForegroundReconnect();
+    if (tabToken) {
+      const res = await authenticateWithToken(tabToken);
+      if (!res.ok) {
+        showPairDialog(res.error || 'Invalid access token.');
+        return;
+      }
+      authReady = true;
+      connect();
+      initPushUi().catch(() => {});
+      return;
+    }
+    const existingOk = await probeExistingSession();
+    if (existingOk) {
+      authReady = true;
+      connect();
+      initPushUi().catch(() => {});
+      return;
+    }
+    showPairDialog('');
+  }
+
+  let booted = false;
+  window.acquireVsCodeApi = function () {
+    if (!booted) {
+      booted = true;
+      bootPromise = boot().catch(() => {});
+    }
+    return {
+      postMessage: sendPostMessage,
+      onMessage(fn) {
+        if (typeof fn === 'function') privateListeners.add(fn);
+        return () => privateListeners.delete(fn);
+      },
+      getState() {
+        try { return JSON.parse(localStorage.getItem('grokGuiState') || 'null'); } catch (_) { return null; }
+      },
+      setState(state) {
+        try { localStorage.setItem('grokGuiState', JSON.stringify(state)); } catch (_) { /* quota */ }
+      },
+    };
+  };
+})();

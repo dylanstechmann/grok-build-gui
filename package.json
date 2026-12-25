@@ -1,0 +1,268 @@
+{
+  "name": "grok-build-gui",
+  "displayName": "Grok Build (private)",
+  "description": "Private chat GUI for the Grok Build CLI, using your grok.com subscription.",
+  "publisher": "local",
+  "version": "0.8.0",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Grok Build does not spawn the CLI or load workspace skills/history in untrusted workspaces."
+    }
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onView:grokBuild.chatView",
+    "onWebviewPanel:grokBuild.chat",
+    "onWebviewPanel:grokBuild.settings"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "grokBuildContainer",
+          "title": "Grok",
+          "icon": "media/grok.svg"
+        }
+      ]
+    },
+    "views": {
+      "grokBuildContainer": [
+        {
+          "type": "webview",
+          "id": "grokBuild.chatView",
+          "name": "Chat",
+          "icon": "media/grok.svg",
+          "contextualTitle": "Grok Build"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "grokBuild.open",
+        "title": "Open Chat",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.openEditor",
+        "title": "Open Chat in Editor",
+        "category": "Grok",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "grokBuild.newChat",
+        "title": "New Chat",
+        "category": "Grok",
+        "icon": "$(add)"
+      },
+      {
+        "command": "grokBuild.stop",
+        "title": "Stop Current Turn",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.askSelection",
+        "title": "Ask About Selection",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.pickModel",
+        "title": "Pick Model",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.signIn",
+        "title": "Sign In (device code)",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.openSettings",
+        "title": "Open Settings Panel",
+        "category": "Grok",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "grokBuild.signOut",
+        "title": "Sign Out",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.clearHistory",
+        "title": "Clear Conversation History",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.useTerminalContext",
+        "title": "Use Terminal Output as Context",
+        "category": "Grok"
+      },
+      {
+        "command": "grokBuild.exportConversation",
+        "title": "Export Current Conversation as Markdown",
+        "category": "Grok"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "grokBuild.askSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@9"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "grokBuild.newChat",
+          "when": "view == grokBuild.chatView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "grokBuild.openEditor",
+          "when": "view == grokBuild.chatView",
+          "group": "navigation@2"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "grokBuild.open",
+        "key": "ctrl+alt+g",
+        "mac": "cmd+alt+g"
+      },
+      {
+        "command": "grokBuild.askSelection",
+        "key": "ctrl+alt+a",
+        "mac": "cmd+alt+a",
+        "when": "editorHasSelection"
+      }
+    ],
+    "configuration": {
+      "title": "Grok Build",
+      "properties": {
+        "grokBuild.executablePath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "",
+          "description": "Path to the grok binary (~ is expanded). Empty resolves ~/.local/bin/grok, ~/.grok/bin/grok, then PATH."
+        },
+        "grokBuild.defaultModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model id passed as -m (e.g. grok-4.7). Empty uses the CLI default."
+        },
+        "grokBuild.permissionMode": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "bypassPermissions",
+            "acceptEdits",
+            "auto",
+            "plan",
+            "dontAsk",
+            "default"
+          ],
+          "enumDescriptions": [
+            "Run all tools without prompts.",
+            "Auto-approve file edits; prompt for other actions.",
+            "Auto-review safe tools automatically.",
+            "Read-only planning mode (no edits or shell commands).",
+            "Strict mode: decline tools that would require approval.",
+            "Default CLI prompting behavior."
+          ],
+          "default": "bypassPermissions",
+          "description": "Permission mode for each turn. bypassPermissions runs tools without prompts; plan is read-only planning."
+        },
+        "grokBuild.showThinking": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the model's reasoning trace in a collapsible block."
+        },
+        "grokBuild.extraArgs": {
+          "type": "array",
+          "scope": "machine",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments appended to each headless grok invocation."
+        },
+        "grokBuild.autoIncludeActiveFile": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "Prepend the active editor file (path + content, capped at 8000 chars) to every message. Sensitive files (.env, keys, credentials) are excluded."
+        },
+        "grokBuild.contextWindowTokens": {
+          "type": "number",
+          "default": 0,
+          "minimum": -1,
+          "description": "Context window size in tokens for the usage bar in the chat footer. 0 auto-detects from the CLI / models cache, -1 hides the bar, and a positive number overrides the window size."
+        },
+        "grokBuild.compactModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model used for /compact and fork summarization calls (e.g. a lighter grok model). Empty uses the CLI default. These calls run on your grok.com subscription."
+        },
+        "grokBuild.streamPartial": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --include-partial-messages so assistant text streams token-by-token instead of arriving in whole blocks."
+        },
+        "grokBuild.reasoningEffort": {
+          "type": "string",
+          "enum": [
+            "",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "enumDescriptions": [
+            "Use the CLI default reasoning effort.",
+            "Faster replies with minimal reasoning.",
+            "Balanced reasoning depth.",
+            "Deeper reasoning for complex problems.",
+            "Maximum reasoning effort."
+          ],
+          "default": "",
+          "description": "Reasoning effort passed as --reasoning-effort on each turn. Empty uses the CLI default."
+        },
+        "grokBuild.maxHistory": {
+          "type": "number",
+          "default": 200,
+          "minimum": 10,
+          "maximum": 1000,
+          "description": "Maximum number of saved conversations kept in workspace history."
+        },
+        "grokBuild.timestamps": {
+          "type": "string",
+          "enum": [
+            "off",
+            "minimal",
+            "on"
+          ],
+          "enumDescriptions": [
+            "Hide timestamps on turns.",
+            "Show HH:MM on user turns.",
+            "Show HH:MM:SS on user turns."
+          ],
+          "default": "off",
+          "description": "Display timestamps on conversation turns (off, minimal, or on)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js && node test/smoke.js",
+    "web": "node web/server.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository --skip-license"
+  }
+}

@@ -1,0 +1,80 @@
+/* Standalone theme: maps the VS Code CSS variables the chat UI uses onto a
+   local palette, so the same chat.css works outside a webview. */
+:root {
+  color-scheme: dark;
+  --vscode-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Ubuntu, sans-serif;
+  --vscode-font-size: 13px;
+  --vscode-editor-font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --vscode-editor-font-size: 12px;
+  --vscode-editor-background: #1f1f1f;
+  --vscode-foreground: #cccccc;
+  --vscode-descriptionForeground: #9d9d9d;
+  --vscode-panel-border: #2e2e2e;
+  --vscode-sideBar-background: #181818;
+  --vscode-textLink-foreground: #4daafc;
+  --vscode-testing-iconPassed: #3fb950;
+  --vscode-testing-iconFailed: #f85149;
+  --vscode-dropdown-background: #313131;
+  --vscode-dropdown-border: #3c3c3c;
+  --vscode-focusBorder: #0078d4;
+  --vscode-icon-foreground: #cccccc;
+  --vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
+  --vscode-scrollbarSlider-background: rgba(121, 121, 121, 0.4);
+  --vscode-keybindingLabel-background: rgba(128, 128, 128, 0.17);
+  --vscode-keybindingLabel-border: rgba(128, 128, 128, 0.3);
+  --vscode-button-background: #0078d4;
+  --vscode-button-foreground: #ffffff;
+  --vscode-button-hoverBackground: #026ec1;
+  --vscode-textBlockQuote-border: rgba(128, 128, 128, 0.45);
+  --vscode-textCodeBlock-background: rgba(128, 128, 128, 0.15);
+  --vscode-editorWidget-background: #202020;
+  --vscode-inputValidation-errorBorder: #f85149;
+  --vscode-inputValidation-errorBackground: rgba(248, 81, 73, 0.1);
+  --vscode-statusBarItem-errorBackground: #c72e0f;
+  --vscode-statusBarItem-errorForeground: #ffffff;
+  --vscode-gitDecoration-deletedResourceForeground: #f85149;
+  --vscode-gitDecoration-addedResourceForeground: #3fb950;
+  --vscode-diffEditor-removedTextBackground: rgba(248, 81, 73, 0.16);
+  --vscode-diffEditor-insertedTextBackground: rgba(63, 185, 80, 0.16);
+  --vscode-input-background: #313131;
+  --vscode-input-foreground: #cccccc;
+  --vscode-input-border: #3c3c3c;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --vscode-editor-background: #ffffff;
+    --vscode-foreground: #3b3b3b;
+    --vscode-descriptionForeground: #717171;
+    --vscode-panel-border: #e5e5e5;
+    --vscode-sideBar-background: #f8f8f8;
+    --vscode-textLink-foreground: #006ab1;
+    --vscode-testing-iconPassed: #1a7f37;
+    --vscode-testing-iconFailed: #cf222e;
+    --vscode-dropdown-background: #ffffff;
+    --vscode-dropdown-border: #cecece;
+    --vscode-icon-foreground: #424242;
+    --vscode-toolbar-hoverBackground: rgba(184, 184, 184, 0.31);
+    --vscode-scrollbarSlider-background: rgba(100, 100, 100, 0.4);
+    --vscode-keybindingLabel-background: rgba(128, 128, 128, 0.17);
+    --vscode-keybindingLabel-border: rgba(128, 128, 128, 0.3);
+    --vscode-button-background: #005fb8;
+    --vscode-button-foreground: #ffffff;
+    --vscode-button-hoverBackground: #0258a8;
+    --vscode-textBlockQuote-border: rgba(128, 128, 128, 0.45);
+    --vscode-textCodeBlock-background: rgba(128, 128, 128, 0.1);
+    --vscode-editorWidget-background: #f8f8f8;
+    --vscode-statusBarItem-errorBackground: #b91c1c;
+    --vscode-statusBarItem-errorForeground: #ffffff;
+    --vscode-gitDecoration-deletedResourceForeground: #cf222e;
+    --vscode-gitDecoration-addedResourceForeground: #1a7f37;
+    --vscode-diffEditor-removedTextBackground: rgba(207, 34, 46, 0.12);
+    --vscode-diffEditor-insertedTextBackground: rgba(26, 127, 55, 0.12);
+    --vscode-input-background: #ffffff;
+    --vscode-input-foreground: #3b3b3b;
+    --vscode-input-border: #cecece;
+  }
+}
+
+body { height: 100vh; height: 100dvh; }

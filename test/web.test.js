@@ -1,0 +1,449 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { ROOT, waitFor, makeFakeProc } = require('./helpers');
+const { createWebServer } = require(path.join(ROOT, 'web/server.js'));
+
+function httpReq(port, opts) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: opts.method || 'GET',
+      path: opts.path || '/',
+      headers: opts.headers || {},
+    }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    if (opts.body) req.write(opts.body);
+    req.end();
+  });
+}
+
+function connectSse(port, token) {
+  return new Promise((resolve, reject) => {
+    const events = [];
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: `/api/events?t=${encodeURIComponent(token)}`,
+      headers: { Host: `127.0.0.1:${port}` },
+    }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of frame.split('\n')) {
+            if (line.startsWith('data: ')) {
+              try { events.push(JSON.parse(line.slice(6))); } catch (_) { /* ignore */ }
+            }
+          }
+        }
+      });
+      resolve({ status: res.statusCode, headers: res.headers, events, close: () => req.destroy() });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('web/server.js: enforces Host, Origin, Content-Type, token, /media/ confinement, and security headers', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web-cwd-'));
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'secret-test-token-123',
+    spawn: () => makeFakeProc(),
+  });
+  const port = await app.start(0, 0);
+  try {
+    // 1. Security headers on index.html and /media/chat.js
+    const idx = await httpReq(port, { path: '/', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(idx.status, 200);
+    assert.ok(idx.headers['content-security-policy'], 'CSP header required');
+    assert.equal(idx.headers['x-frame-options'], 'DENY');
+    assert.equal(idx.headers['referrer-policy'], 'no-referrer');
+    assert.equal(idx.headers['x-content-type-options'], 'nosniff');
+
+    const mediaOk = await httpReq(port, { path: '/media/chat.js', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(mediaOk.status, 200);
+
+    // 2. /media/ path traversal MUST be blocked (cannot read extension.js or package.json!)
+    const trav1 = await httpReq(port, { path: '/media/../extension.js', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(trav1.status, 404, '/media/../extension.js must be blocked');
+    const trav2 = await httpReq(port, { path: '/media/%2e%2e/package.json', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(trav2.status, 404, 'encoded /media/%2e%2e/package.json must be blocked');
+
+    // 3. DNS rebinding evil Host rejected
+    const badHost = await httpReq(port, { path: '/', headers: { Host: 'evil.example.com' } });
+    assert.equal(badHost.status, 403, 'non-loopback Host header must be rejected');
+
+    // 4. Evil Origin and cross-port localhost Origin rejected on POST /api/message
+    const badOrigin = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'http://evil.example.com',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(badOrigin.status, 403, 'cross-origin POST must be rejected');
+
+    const crossPortOrigin = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port === 3000 ? 3001 : 3000}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(crossPortOrigin.status, 403, 'cross-port localhost Origin must be rejected');
+
+    // Forwarded loopback port (Host === Origin host) is allowed
+    const forwardedOk = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: {
+        Host: 'localhost:9999',
+        Origin: 'http://localhost:9999',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(forwardedOk.status, 200, 'same-origin forwarded loopback port should be allowed');
+
+    // 5. Missing/wrong token rejected
+    const badToken = await httpReq(port, {
+      method: 'POST',
+      path: '/api/message?t=wrong',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(badToken.status, 403);
+
+    // 6. Missing Content-Type: application/json rejected (CSRF defense)
+    const badType = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(badType.status, 415, 'non-JSON Content-Type must be rejected with 415');
+  } finally {
+    app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('web/server.js: multi-tab ready does not reset other tabs, slash commands are not billed as LLM prompts, models_cache fallback populates ctxbar, auth handles "Not logged in", and shutdown flushes atomic state', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web2-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web2-cwd-'));
+  fs.mkdirSync(path.join(tmpHome, '.grok'), { recursive: true });
+  fs.writeFileSync(path.join(tmpHome, '.grok', 'models_cache.json'), JSON.stringify({
+    models: { 'grok-4.7': { info: { context_window: 200000 } } },
+  }));
+
+  const spawned = [];
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'tok-web-parity-1234',
+    spawn: (bin, args) => {
+      const p = makeFakeProc();
+      spawned.push({ bin, args, proc: p });
+      if (args[0] === 'models') {
+        setImmediate(() => {
+          p.stdout.emit('data', 'Not logged in.\n');
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        });
+      }
+      return p;
+    },
+  });
+  const port = await app.start(0, 0);
+  let tab1 = null;
+  let tab2 = null;
+  try {
+    // 1. Auth "Not logged in" classified as signed-out
+    await app.refreshCliInfo();
+    assert.equal(app.snapshot().auth, 'signed-out', '"Not logged in" must classify as signed-out');
+
+    // 2. Connect Tab 1 via SSE
+    tab1 = await connectSse(port, app.token);
+    await waitFor(() => tab1.events.some((e) => e.type === 'transcript'));
+    const initialTranscriptCount = tab1.events.filter((e) => e.type === 'transcript').length;
+    assert.equal(initialTranscriptCount, 1);
+
+    // 3. Connect Tab 2 and send POST /api/message { type: 'ready' } -> MUST NOT broadcast transcript reset to Tab 1!
+    tab2 = await connectSse(port, app.token);
+    await waitFor(() => tab2.events.some((e) => e.type === 'transcript'));
+    const readyRes = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(readyRes.status, 200);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(tab1.events.filter((e) => e.type === 'transcript').length, 1, 'Tab 2 ready must NOT broadcast transcript reset to Tab 1');
+
+    // 4. Web-parity slash commands (/history, /compact, /export, /skills) work locally and NEVER spawn `grok -p` on empty chat!
+    const beforeSpawns = spawned.length;
+    for (const cmd of ['/history', '/compact', '/export', '/skills']) {
+      await httpReq(port, {
+        method: 'POST',
+        path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'send', text: cmd }),
+      });
+    }
+    assert.equal(spawned.length, beforeSpawns, 'local slash commands must never be billed to grok -p');
+    await waitFor(() => tab1.events.some((e) => e.type === 'showHistory'));
+    await waitFor(() => tab1.events.filter((e) => e.type === 'event' && e.event.kind === 'addNotice').length >= 3);
+
+    // 5. openFile emits path notice instead of silent drop
+    await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'openFile', path: 'src/app.js' }),
+    });
+    await waitFor(() => tab1.events.some((e) => e.type === 'event' && e.event.kind === 'addNotice' && e.event.text.includes('src/app.js')));
+
+    // 6. Real turn without modelUsage.contextWindow falls back to ~/.grok/models_cache.json!
+    await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'setModel', model: 'grok-4.7' }),
+    });
+    await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'send', text: 'Hello web' }),
+    });
+    const turnSpawn = await waitFor(() => spawned.find((s) => s.args.includes('-p')));
+    turnSpawn.proc.stdout.emit('data', JSON.stringify({ type: 'system', subtype: 'init', session_id: 'web-sid-1', model: 'grok-4.7' }) + '\n');
+    turnSpawn.proc.stdout.emit('data', JSON.stringify({ type: 'stream_event', event: { type: 'message_delta', usage: { input_tokens: 10000, output_tokens: 1000, cache_read_input_tokens: 9000 } } }) + '\n');
+    turnSpawn.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'web-sid-1', result: 'Web reply' }) + '\n');
+    turnSpawn.proc.exitCode = 0;
+    turnSpawn.proc.emit('close', 0, null);
+
+    await waitFor(() => app.snapshot().sessionStats && app.snapshot().sessionStats.contextWindow === 200000);
+    assert.equal(app.snapshot().sessionStats.lastContextTokens, 20000);
+    assert.equal(Math.round(app.snapshot().sessionStats.contextUsedPercent), 10);
+
+    // 7. shutdown flushes pending debounced per-cwd state atomically to disk with mode 0600
+    await app.shutdown();
+    const saved = JSON.parse(fs.readFileSync(app.getStateFile(), 'utf8'));
+    assert.equal(saved.version, 2);
+    assert.equal(saved.sessionId, 'web-sid-1');
+    const mode = fs.statSync(app.getStateFile()).mode & 0o777;
+    assert.equal(mode, 0o600, 'state file should have 0600 permissions');
+  } finally {
+    if (tab1) tab1.close();
+    if (tab2) tab2.close();
+    app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('web/public/bridge.js: passes noopener,noreferrer on window.open, surfaces failed POSTs and SSE disconnect/reconnect', async () => {
+  const vm = require('node:vm');
+  const opened = [];
+  const dispatched = [];
+  let esInstance = null;
+  let fetchMode = 'http500';
+
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url;
+      esInstance = this;
+    }
+  }
+  class FakeMessageEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.data = init && init.data;
+    }
+  }
+
+  const sandbox = {
+    location: { search: '?t=tok123' },
+    URLSearchParams,
+    EventSource: FakeEventSource,
+    MessageEvent: FakeMessageEvent,
+    localStorage: { getItem: () => null, setItem() {} },
+    fetch: async () => {
+      if (fetchMode === 'http500') return { ok: false, status: 500 };
+      if (fetchMode === 'reject') throw new Error('ECONNREFUSED');
+      return { ok: true, status: 200 };
+    },
+    window: {
+      open: (url, target, features) => opened.push({ url, target, features }),
+      dispatchEvent: (ev) => dispatched.push(ev.data),
+    },
+  };
+  const src = fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8');
+  vm.runInNewContext(src, sandbox, { filename: 'web/public/bridge.js' });
+  const api = sandbox.window.acquireVsCodeApi();
+
+  // 1. openExternal enforces https?:// and passes noopener,noreferrer
+  api.postMessage({ type: 'openExternal', href: 'https://x.ai' });
+  api.postMessage({ type: 'openExternal', href: 'javascript:alert(1)' });
+  api.postMessage({ type: 'openExternal', href: 'http:evil' });
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].url, 'https://x.ai');
+  assert.equal(opened[0].features, 'noopener,noreferrer');
+
+  // 2. Failed POST (HTTP 500) surfaces turn_error for `send` with retryPrompt preserved
+  dispatched.length = 0;
+  api.postMessage({ type: 'send', text: 'important unsent prompt' });
+  await waitFor(() => dispatched.some((d) => d.type === 'event' && d.event.kind === 'turn_error'));
+  const errEvt = dispatched.find((d) => d.type === 'event' && d.event.kind === 'turn_error').event;
+  assert.equal(errEvt.retryPrompt, 'important unsent prompt', 'failed send POST must attach retryPrompt so Retry restores user input');
+
+  // 3. Network failure surfaces notice for non-send
+  fetchMode = 'reject';
+  dispatched.length = 0;
+  api.postMessage({ type: 'stop' });
+  await waitFor(() => dispatched.some((d) => d.type === 'event' && d.event.kind === 'addNotice' && /Could not reach/.test(d.event.text)));
+
+  // 4. SSE disconnect/reconnect notices (debounced)
+  dispatched.length = 0;
+  esInstance.onopen();
+  esInstance.onerror();
+  esInstance.onerror(); // duplicate error should not spam
+  assert.equal(dispatched.filter((d) => d.event && /Disconnected/.test(d.event.text)).length, 1);
+  esInstance.onopen();
+  assert.equal(dispatched.filter((d) => d.event && /Reconnected/.test(d.event.text)).length, 1);
+});
+
+test('web/server.js: restores sessionStats on restart, clears stale --resume, handles HEAD without body, allows https loopback origin, rejects >1MB POST cleanly, and handles exit-0 result errors', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web3-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web3-cwd-'));
+  const stateFile = path.join(tmpHome, '.grok', 'gui-web-state.json');
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify({
+    [path.resolve(tmpCwd)]: {
+      sessionId: 'stale-web-sid',
+      transcript: [
+        { kind: 'turn_start', prompt: 'Previous turn' },
+        { kind: 'result', ok: true, costUsd: 0.02, usage: { input_tokens: 4000, output_tokens: 500 }, lastContextTokens: 4500, contextWindow: 100000 },
+      ],
+    },
+  }));
+
+  const spawned = [];
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    stateFile,
+    token: 'tok-web3-12345678',
+    spawn: (bin, args) => {
+      const p = makeFakeProc();
+      spawned.push({ bin, args, proc: p });
+      return p;
+    },
+  });
+  const port = await app.start(0, 0);
+  try {
+    // 1. Restarted server restores sessionStats from saved transcript!
+    const snap = app.snapshot();
+    assert.ok(snap.sessionStats, 'loadState must reconstruct sessionStats from reloaded transcript');
+    assert.equal(snap.sessionStats.turnCount, 1);
+    assert.equal(snap.sessionStats.lastContextTokens, 4500);
+    assert.equal(snap.sessionStats.contextWindow, 100000);
+
+    // 2. HEAD /media/chat.js returns 200 with empty body
+    const headRes = await httpReq(port, { method: 'HEAD', path: '/media/chat.js', headers: { Host: `127.0.0.1:${port}` } });
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.body, '', 'HEAD request must return empty body');
+
+    // 3. https loopback origin matching Host is allowed
+    const httpsOk = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: 'localhost:9999', Origin: 'https://localhost:9999', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(httpsOk.status, 200);
+
+    // 4. >1MB multi-chunk POST returns 413 JSON cleanly without TCP reset or server crash
+    const tooBig = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port, method: 'POST', path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json', Connection: 'close' },
+      }, (res) => {
+        let b = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { b += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: b }));
+      });
+      req.on('error', reject);
+      const chunk = 'x'.repeat(600000);
+      req.write(chunk);
+      req.write(chunk);
+      req.end();
+    });
+    assert.equal(tooBig.status, 413);
+    assert.match(tooBig.body, /payload too large/);
+
+    // 5. Stale --resume failure clears sessionId
+    await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'send', text: 'Resume me' }),
+    });
+    const t1 = await waitFor(() => spawned.find((s) => s.args.includes('--resume')));
+    t1.proc.stderr.emit('data', 'Error: session not found\n');
+    t1.proc.exitCode = 1;
+    t1.proc.emit('close', 1, null);
+    assert.equal(app.snapshot().sessionId, null, 'stale --resume error must clear sessionId in web server');
+
+    // 6. Exit-0 turn with result.ok=false ("Not logged in") marks signed-out instead of signed-in!
+    await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'send', text: 'Exit 0 error' }),
+    });
+    const t2 = spawned[spawned.length - 1];
+    t2.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'error', is_error: true, errors: ['Not logged in'] }) + '\n');
+    t2.proc.exitCode = 0;
+    t2.proc.emit('close', 0, null);
+    assert.equal(app.snapshot().auth, 'signed-out', 'exit-0 result.ok=false must not fake signed-in');
+  } finally {
+    app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
