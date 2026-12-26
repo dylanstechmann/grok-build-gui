@@ -1,5 +1,6 @@
 node_modules
 *.vsix
+*.vsix.sha256
 *.tgz
 .git*
 .vscode
@@ -10,5 +11,6 @@ web
 web/node_modules/**
 package-lock.json
 implementation_plan.md
+COLAB_COMPUTE_SUGGESTIONS.md
 .DS_Store
 coverage

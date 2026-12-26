@@ -585,6 +585,10 @@ test('HTML contract: getWebviewHtml, getSettingsHtml, and web/public/index.html 
     assert.ok(webHtml.includes('rel="manifest" href="/manifest.json"'));
     assert.ok(webHtml.includes('rel="apple-touch-icon"'));
     assert.ok(webHtml.includes('apple-mobile-web-app-capable'));
+    assert.ok(webHtml.includes('closedby="none"'), 'pairDialog must declare closedby="none"');
+    assert.ok(webHtml.includes('>🔑</button>'), 'web #signIn icon must be 🔑');
+    assert.ok(webHtml.includes('media="(prefers-color-scheme: light)"'), 'index.html must include light-mode theme-color');
+    assert.ok(webHtml.includes('media="(prefers-color-scheme: dark)"'), 'index.html must include dark-mode theme-color');
   } finally {
     h.cleanup();
   }
@@ -618,7 +622,63 @@ test('chat.js & chat.css: signed-out welcome Sign In CTA and coarse-pointer 44px
   assert.match(css, /\.topbar\s*\{[^}]*container-type:\s*inline-size/s);
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*44px/);
   assert.match(css, /details\.thinking\s+summary,\s*\.toolresult\s+summary\s*\{[^}]*min-block-size:\s*44px/s);
+  assert.match(css, /\.slash-item\s*\{[^}]*min-block-size:\s*44px/s);
   assert.match(css, /\.history-row\s+\.history-actions\s+button/);
   assert.match(css, /\.queue-chip/);
   assert.match(css, /\.copy/);
+});
+
+test('chat.js: Web mode welcome CTA copies command + refreshes auth without clearing welcome on pre-turn notices, skips focus when pairDialog is open, and guards slash-item blur', async () => {
+  // 1. Web mode welcome CTA: Copy sign-in command + Refresh status + pre-turn addNotice preserves .welcome!
+  const copied = [];
+  const dom = loadChatDom();
+  dom.sandbox.navigator.clipboard.writeText = async (txt) => { copied.push(txt); };
+  dom.posted.length = 0;
+
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: { auth: 'signed-out', capabilities: { openFile: false, history: true, settingsPanel: false, fileContext: false } },
+  });
+  const signInBtn = dom.byId.get('transcript').querySelector('.welcome-signin-btn');
+  const refreshBtn = dom.byId.get('transcript').querySelector('.welcome-refresh-btn');
+  assert.ok(signInBtn && /Copy sign-in command/i.test(signInBtn.textContent));
+  assert.ok(refreshBtn && !refreshBtn.classList.contains('hidden'), 'Web mode must reveal Refresh status button');
+
+  signInBtn.dispatch('click');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(copied, ['grok login --device-auth']);
+  assert.ok(dom.byId.get('transcript').querySelector('.welcome'), 'pre-turn notice after copy must NOT clear welcome card');
+
+  refreshBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'refreshAuth'), 'clicking Refresh status must post refreshAuth');
+  assert.ok(dom.byId.get('transcript').querySelector('.welcome'), 'pre-turn notice from Refresh status must NOT clear welcome card');
+
+  // 2. Skip inputEl.focus() on load when #pairDialog is already open
+  const domPair = makeMinimalDom([
+    'transcript', 'srStatus', 'untrustedBanner', ['manageTrustBtn', 'button'],
+    ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
+    ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
+    'statsLabel', 'authDot', 'hint', ['fileCtx', 'button'], 'ctxbar', 'ctxbarfill', 'ctxbarlabel',
+    ['newChat', 'button'], ['history', 'button'], ['settings', 'button'], 'queueRow',
+    ['pairDialog', 'dialog'], ['pairTokenInput', 'input'],
+  ]);
+  domPair.byId.get('pairDialog').open = true;
+  domPair.byId.get('pairTokenInput').focus();
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'media/chat.js'), 'utf8'), domPair.sandbox, { filename: 'media/chat.js' });
+  assert.equal(domPair.doc.activeElement, domPair.byId.get('pairTokenInput'), 'chat.js must not steal focus from open #pairDialog');
+
+  // 3. Slash menu pointerdown guards against input blur closing menu before click completes
+  const input = dom.byId.get('input');
+  input.value = '/mo';
+  input.dispatch('input');
+  const slashMenu = dom.body.querySelector('.slash-menu');
+  const firstItem = slashMenu.querySelector('.slash-item');
+  assert.ok(firstItem && !slashMenu.classList.contains('hidden'));
+  firstItem.dispatch('pointerdown');
+  input.dispatch('blur');
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(slashMenu.classList.contains('hidden'), false, 'pointerdown on slash-item must prevent blur timer from closing slash menu before click');
+  firstItem.dispatch('click');
+  assert.equal(input.value, firstItem.dataset.cmd + ' ');
+  assert.equal(slashMenu.classList.contains('hidden'), true);
 });

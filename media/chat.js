@@ -115,6 +115,15 @@ function updateWelcomeAuthCta(root) {
   const box = container.querySelector('.welcome-signin');
   if (!box) return;
   box.classList.toggle('hidden', state.auth !== 'signed-out');
+  const isWebMode = Boolean(state.capabilities && state.capabilities.settingsPanel === false);
+  const signInBtn = box.querySelector('.welcome-signin-btn');
+  if (signInBtn) {
+    signInBtn.textContent = isWebMode ? 'Copy sign-in command' : 'Sign in with Grok';
+  }
+  const refreshBtn = box.querySelector('.welcome-refresh-btn');
+  if (refreshBtn) {
+    refreshBtn.classList.toggle('hidden', !isWebMode);
+  }
 }
 
 function showWelcome() {
@@ -146,7 +155,33 @@ function showWelcome() {
   signInBtn.type = 'button';
   signInBtn.className = 'welcome-signin-btn';
   signInBtn.textContent = 'Sign in with Grok';
-  signInBtn.addEventListener('click', () => post({ type: 'signIn' }));
+  signInBtn.addEventListener('click', () => {
+    const isWebMode = Boolean(state.capabilities && state.capabilities.settingsPanel === false);
+    if (isWebMode) {
+      const cmd = 'grok login --device-auth';
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(cmd).then(() => {
+          signInBtn.textContent = 'Copied!';
+          addNotice('Copied `grok login --device-auth` — run it in a terminal, then click Refresh status.');
+          setTimeout(() => updateWelcomeAuthCta(), 1500);
+        }).catch(() => post({ type: 'signIn' }));
+      } else {
+        post({ type: 'signIn' });
+      }
+      return;
+    }
+    post({ type: 'signIn' });
+  });
+
+  const refreshAuthBtn = document.createElement('button');
+  refreshAuthBtn.id = 'welcomeRefreshAuthBtn';
+  refreshAuthBtn.type = 'button';
+  refreshAuthBtn.className = 'welcome-refresh-btn hidden';
+  refreshAuthBtn.textContent = 'Refresh status';
+  refreshAuthBtn.addEventListener('click', () => {
+    post({ type: 'refreshAuth' });
+    addNotice('Refreshing Grok CLI sign-in status…');
+  });
 
   const signInHint = document.createElement('span');
   signInHint.className = 'welcome-signin-hint muted';
@@ -156,7 +191,7 @@ function showWelcome() {
   signInCode.textContent = 'grok login --device-auth';
   signInHint.append(signInPrefix, signInCode);
 
-  signInActions.append(signInBtn, signInHint);
+  signInActions.append(signInBtn, refreshAuthBtn, signInHint);
   signInBox.append(signInMsg, signInActions);
 
   const keys = document.createElement('div');
@@ -166,6 +201,7 @@ function showWelcome() {
 
   wrap.append(h2, p, signInBox, keys);
   transcriptEl.appendChild(wrap);
+  updateWelcomeAuthCta(wrap);
 }
 
 function clearWelcome() {
@@ -947,7 +983,6 @@ function addNotice(text) {
   note.className = 'notice';
   note.textContent = text;
   if (!turn) {
-    clearWelcome();
     transcriptEl.appendChild(note);
   } else {
     turn.assistant.appendChild(note);
@@ -1175,6 +1210,29 @@ const DEFAULT_SLASH_COMMANDS = [
 let slashMenu = null;
 let slashMatches = [];
 let slashIndex = -1;
+let slashMenuPointerActive = false;
+let slashPointerResetTimer = null;
+let slashBlurTimer = null;
+
+function markSlashPointerActive() {
+  slashMenuPointerActive = true;
+  if (slashPointerResetTimer) clearTimeout(slashPointerResetTimer);
+  slashPointerResetTimer = setTimeout(() => {
+    slashPointerResetTimer = null;
+    slashMenuPointerActive = false;
+  }, 500);
+}
+
+function selectSlashCommand(cmd) {
+  slashMenuPointerActive = false;
+  if (slashPointerResetTimer) { clearTimeout(slashPointerResetTimer); slashPointerResetTimer = null; }
+  if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
+  inputEl.value = cmd + ' ';
+  hideSlashMenu();
+  vscode.setState({ draft: inputEl.value });
+  inputEl.focus();
+  autosize();
+}
 
 if (inputEl && typeof inputEl.setAttribute === 'function') {
   inputEl.setAttribute('role', 'combobox');
@@ -1209,6 +1267,9 @@ function ensureSlashMenu() {
   slashMenu.className = 'slash-menu hidden';
   slashMenu.setAttribute('role', 'listbox');
   slashMenu.setAttribute('aria-label', 'Slash commands');
+  slashMenu.addEventListener('pointerdown', markSlashPointerActive);
+  slashMenu.addEventListener('mousedown', markSlashPointerActive);
+  slashMenu.addEventListener('touchstart', markSlashPointerActive);
   document.body.appendChild(slashMenu);
   return slashMenu;
 }
@@ -1246,6 +1307,7 @@ function updateSlashMenu() {
   const matches = allSlashCommands().filter((c) =>
     c.cmd.startsWith(q) || (c.aliases && c.aliases.some((a) => a.startsWith(q))));
   if (!matches.length) { hideSlashMenu(); return; }
+  if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
   const menu = ensureSlashMenu();
   menu.innerHTML = matches.map((c, idx) =>
     `<div id="slash-opt-${idx}" class="slash-item" role="option" aria-selected="false" data-cmd="${esc(c.cmd)}"><span class="slash-cmd">${esc(c.cmd)}</span><span class="slash-desc">${esc(c.desc)}</span></div>`
@@ -1262,12 +1324,16 @@ function updateSlashMenu() {
   slashIndex = matches.length ? 0 : -1;
   markSlashActive();
   menu.querySelectorAll('.slash-item').forEach((el) => {
+    el.addEventListener('pointerdown', markSlashPointerActive);
     el.addEventListener('mousedown', (e) => {
-      e.preventDefault();
-      inputEl.value = el.dataset.cmd + ' ';
-      hideSlashMenu();
-      inputEl.focus();
-      autosize();
+      markSlashPointerActive();
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    });
+    el.addEventListener('click', (e) => {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault();
+      if (slashMenu && !slashMenu.classList.contains('hidden')) {
+        selectSlashCommand(el.dataset.cmd);
+      }
     });
   });
 }
@@ -1368,8 +1434,20 @@ function sendPrompt() {
   post({ type: 'send', text });
 }
 
+function hasOpenModalDialog() {
+  if (historyOpen) return true;
+  const pairDlg = $('pairDialog');
+  if (pairDlg && pairDlg.open) return true;
+  if (typeof document !== 'undefined' && document && typeof document.querySelector === 'function') {
+    if (document.querySelector('dialog[open]')) return true;
+  }
+  return false;
+}
+
 function handleEscapeKey(e) {
   if (!e || e.key !== 'Escape' || e._escapeHandled) return;
+  const pairDlg = $('pairDialog');
+  if (pairDlg && pairDlg.open) return;
   if (historyOpen) {
     e._escapeHandled = true;
     e.preventDefault();
@@ -1453,8 +1531,19 @@ inputEl.addEventListener('keydown', (e) => {
     handleEscapeKey(e);
   }
 });
+inputEl.addEventListener('focus', () => {
+  if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
+});
 inputEl.addEventListener('blur', () => {
-  setTimeout(hideSlashMenu, 150);
+  if (slashBlurTimer) clearTimeout(slashBlurTimer);
+  slashBlurTimer = setTimeout(() => {
+    slashBlurTimer = null;
+    if (slashMenuPointerActive) return;
+    const active = typeof document !== 'undefined' && document ? document.activeElement : null;
+    if (active === inputEl) return;
+    if (slashMenu && active && typeof slashMenu.contains === 'function' && slashMenu.contains(active)) return;
+    hideSlashMenu();
+  }, 150);
 });
 
 function applyState(next) {
@@ -1642,7 +1731,7 @@ function handleIncomingMessage(msg) {
     case 'prefill':
       inputEl.value = String(msg.text || '') + (inputEl.value || '');
       autosize();
-      inputEl.focus();
+      if (!hasOpenModalDialog()) inputEl.focus();
       break;
     case 'showHistory':
       clearSendPending();
@@ -1678,4 +1767,4 @@ if (saved && typeof saved.draft === 'string') inputEl.value = saved.draft;
 autosize();
 showWelcome();
 post({ type: 'ready' });
-inputEl.focus();
+if (!hasOpenModalDialog()) inputEl.focus();

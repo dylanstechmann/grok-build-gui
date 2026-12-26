@@ -84,6 +84,7 @@ function loadExtensionHarness(opts = {}) {
   const editorChangeListeners = [];
   const docCloseListeners = [];
   const trustGrantListeners = [];
+  const workspaceFoldersChangeListeners = [];
 
   let clipboardText = opts.initialClipboard || '';
 
@@ -122,6 +123,7 @@ function loadExtensionHarness(opts = {}) {
       onDidChangeConfiguration: (fn) => { configChangeListeners.push(fn); return { dispose() {} }; },
       onDidCloseTextDocument: (fn) => { docCloseListeners.push(fn); return { dispose() {} }; },
       onDidGrantWorkspaceTrust: (fn) => { trustGrantListeners.push(fn); return { dispose() {} }; },
+      onDidChangeWorkspaceFolders: (fn) => { workspaceFoldersChangeListeners.push(fn); return { dispose() {} }; },
       asRelativePath: (u) => path.relative(tmpDir, (u && u.fsPath) || String(u)),
     },
     window: {
@@ -332,6 +334,10 @@ function loadExtensionHarness(opts = {}) {
       vscodeStub.workspace.isTrusted = true;
       trustGrantListeners.forEach((fn) => fn());
     },
+    triggerWorkspaceFoldersChange: (folders) => {
+      if (folders !== undefined) vscodeStub.workspace.workspaceFolders = folders;
+      workspaceFoldersChangeListeners.forEach((fn) => fn({ added: [], removed: [] }));
+    },
     triggerTerminalClose: (term) => {
       if (term) term.exitStatus = { code: 0 };
       terminalCloseListeners.forEach((fn) => fn(term));
@@ -459,6 +465,11 @@ function makeMinimalDom(ids, opts = {}) {
     remove() {
       if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
     }
+    contains(node) {
+      if (!node) return false;
+      if (node === this) return true;
+      return this.children.some((c) => c === node || (typeof c.contains === 'function' && c.contains(node)));
+    }
     addEventListener(ev, fn) { (this._listeners[ev] ||= []).push(fn); }
     dispatch(ev, obj = {}) {
       const eventObj = Object.assign({ preventDefault() {}, target: this }, obj);
@@ -474,6 +485,14 @@ function makeMinimalDom(ids, opts = {}) {
     showModal() { this.open = true; }
     close(val) { this.open = false; if (val !== undefined) this.returnValue = val; this.dispatch('close'); }
     querySelector(sel) {
+      if (sel === 'dialog[open]') {
+        for (const c of this.children) {
+          if (c.tagName === 'DIALOG' && c.open) return c;
+          const nested = c.querySelector(sel);
+          if (nested) return nested;
+        }
+        return null;
+      }
       if (sel.startsWith('.')) {
         const cls = sel.slice(1);
         for (const c of this.children) {

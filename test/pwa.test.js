@@ -201,11 +201,59 @@ test('pwa/security: --allowed-hosts, --public-origin, --allow-simple-browser, PO
     // 3. Strict Content-Type essence check rejects `text/plain; charset=application/json`
     const spoofType = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'text/plain; charset=application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'text/plain; charset=application/json' },
       body: '{"type":"ready"}',
     });
     assert.equal(spoofType.status, 415, 'Content-Type essence check must reject non-application/json even if substring matches');
+
+    // 3b. Query-string ?t= token auth is rejected on all non-/api/events endpoints
+    for (const [method, pathStr] of [
+      ['GET', `/api/status?t=${app.token}`],
+      ['GET', `/api/auth/session?t=${app.token}`],
+      ['GET', `/api/export/current?t=${app.token}`],
+      ['GET', `/api/push/vapid-public-key?t=${app.token}`],
+      ['POST', `/api/message?t=${app.token}`],
+    ]) {
+      const qr = await httpReq(port, {
+        method,
+        path: pathStr,
+        headers: { Host: `127.0.0.1:${port}`, 'X-Forwarded-For': '100.64.0.44', 'Content-Type': 'application/json' },
+        body: method === 'POST' ? '{"type":"ready"}' : undefined,
+      });
+      assert.ok(qr.status === 401 || qr.status === 403, `${method} ${pathStr} must reject ?t= query token, got ${qr.status}`);
+    }
+
+    // 3c. isAllowedOrigin rejects http:// scheme downgrade for --public-origin https://... hosts
+    assert.equal(webMod.isAllowedOrigin('http://laptop.tailnet.ts.net', 'laptop.tailnet.ts.net', new Set(['laptop.tailnet.ts.net']), new Set(['https://laptop.tailnet.ts.net'])), false);
+    assert.equal(webMod.isAllowedOrigin('https://laptop.tailnet.ts.net', 'laptop.tailnet.ts.net', new Set(['laptop.tailnet.ts.net']), new Set(['https://laptop.tailnet.ts.net'])), true);
+    assert.equal(webMod.isAllowedOrigin('http://localhost:8765', 'localhost:8765', new Set(['laptop.tailnet.ts.net']), new Set(['https://laptop.tailnet.ts.net'])), true);
+    const downgradeRes = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: {
+        Host: 'laptop.tailnet.ts.net',
+        Origin: 'http://laptop.tailnet.ts.net',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ token: app.token }),
+    });
+    assert.equal(downgradeRes.status, 403, 'http:// origin downgrade for https:// publicOrigin must be rejected');
+
+    // 3d. Rightmost X-Forwarded-Proto wins (spoofed leftmost "https, http" must NOT set Secure)
+    const spoofHttps = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        'X-Forwarded-Proto': 'https, http',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ token: app.token }),
+    });
+    assert.equal(spoofHttps.status, 200);
+    const spoofCookies = extractCookies(spoofHttps.headers['set-cookie']);
+    assert.equal(spoofCookies.raw.some((c) => /;\s*Secure/i.test(c)), false, 'rightmost X-Forwarded-Proto=http must not set Secure');
 
     // 4. Tailscale Serve publicOrigin accepted even when Host is rewritten to 127.0.0.1:<port>!
     const authOk = await httpReq(port, {
@@ -541,12 +589,12 @@ test('pwa/parity: web /history, /compact, /export + GET /api/export/:id, /skills
       method: 'POST',
       path: '/api/push/subscribe',
       headers: { Host: `127.0.0.1:${port}`, Cookie: cookies.header, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpoint: 'https://push.example/ok', keys: { p256dh: 'p1', auth: 'a1' } }),
+      body: JSON.stringify({ endpoint: 'https://web.push.apple.com/ok', keys: { p256dh: 'p1', auth: 'a1' } }),
     });
     assert.equal(noCsrfSub.status, 403);
 
-    // Subscribe two endpoints (one healthy, one returning 410 Gone)
-    for (const ep of ['https://push.example/ok', 'https://push.example/stale-410']) {
+    // Subscribe two valid Web Push endpoints (one healthy, one returning 410 Gone)
+    for (const ep of ['https://web.push.apple.com/ok', 'https://fcm.googleapis.com/fcm/send/stale-410']) {
       const subRes = await httpReq(port, {
         method: 'POST',
         path: '/api/push/subscribe',
@@ -580,7 +628,7 @@ test('pwa/parity: web /history, /compact, /export + GET /api/export/:id, /skills
 
     await waitFor(() => pushCalls.length === 2 && webhookCalls.length === 1);
     await waitFor(() => app.getPushSubscriptions().length === 1, 1500);
-    assert.equal(app.getPushSubscriptions()[0].endpoint, 'https://push.example/ok', '410 Gone subscription must be pruned');
+    assert.equal(app.getPushSubscriptions()[0].endpoint, 'https://web.push.apple.com/ok', '410 Gone subscription must be pruned');
     assert.equal(webhookCalls[0].url, 'https://ntfy.example/grok-alerts');
 
     // Delete remaining subscription cleanly
@@ -588,7 +636,7 @@ test('pwa/parity: web /history, /compact, /export + GET /api/export/:id, /skills
       method: 'DELETE',
       path: '/api/push/subscribe',
       headers: { Host: `127.0.0.1:${port}`, Cookie: cookies.header, 'X-Grok-CSRF': csrfToken, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ endpoint: 'https://push.example/ok' }),
+      body: JSON.stringify({ endpoint: 'https://web.push.apple.com/ok' }),
     });
     assert.equal(delSub.status, 200);
     assert.equal(app.getPushSubscriptions().length, 0);
@@ -987,7 +1035,7 @@ test('pwa/cli: web/server.js startup prints #t= fragment URL only for auto-gener
     }
   }
 
-  // 2. Explicit --token -> suppresses `open:` URL and token from stdout while still writing 0600 urlFile
+  // 2. Explicit --token -> suppresses `open:` URL and token from stdout AND omits #t= from 0600 urlFile
   {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-frag-home-'));
     const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-frag-cwd-'));
@@ -1007,7 +1055,8 @@ test('pwa/cli: web/server.js startup prints #t= fragment URL only for auto-gener
       assert.equal(stdout.includes(token), false, 'startup stdout must not log explicit --token secret');
       assert.equal(stdout.includes('open:'), false, 'startup stdout must omit open: URL when --token is explicit');
       const fileContent = fs.readFileSync(urlFile, 'utf8').trim();
-      assert.match(fileContent, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/#t=${token}$`));
+      assert.match(fileContent, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+      assert.equal(fileContent.includes(token), false, 'gui-web-url must omit #t=<token> when --token is explicit');
       assert.equal(fs.statSync(urlFile).mode & 0o777, 0o600);
     } finally {
       const exited = new Promise((resolve) => child.once('exit', resolve));
@@ -1018,4 +1067,365 @@ test('pwa/cli: web/server.js startup prints #t= fragment URL only for auto-gener
       fs.rmSync(tmpCwd, { recursive: true, force: true });
     }
   }
+
+  // 3. Explicit --token-file -> suppresses token from BOTH stdout and ~/.grok/gui-web-url
+  {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-tf-home-'));
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-tf-cwd-'));
+    const tokFile = path.join(tmpHome, 'secret.token');
+    const urlFile = path.join(tmpHome, '.grok', 'gui-web-url');
+    const token = 'file-based-secret-token-8888';
+    fs.writeFileSync(tokFile, token + '\n', { mode: 0o600 });
+    const child = spawn(
+      process.execPath,
+      [path.join(ROOT, 'web/server.js'), '--cwd', tmpCwd, '--port', '0', '--token-file', tokFile],
+      { env: Object.assign({}, process.env, { HOME: tmpHome, PATH: '' }), stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    try {
+      await waitFor(() => stdout.includes('  bind: 127.0.0.1:') && fs.existsSync(urlFile), 5000);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(stdout.includes(token), false);
+      const fileContent = fs.readFileSync(urlFile, 'utf8').trim();
+      assert.match(fileContent, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+      assert.equal(fileContent.includes(token), false, 'gui-web-url must omit #t=<token> when --token-file is explicit');
+    } finally {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exited;
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
+    }
+  }
+});
+
+test('pwa/v0.8.2: version parity (package.json, web/package.json, sw.js), non-pair /api/* rate limit, session TTL/logout/SSE teardown, and push-SSRF allowlist', async () => {
+  // 1. Version parity across package.json, web/package.json, and sw.js
+  const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const webPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'web/package.json'), 'utf8'));
+  const swSrc = fs.readFileSync(path.join(ROOT, 'web/public/sw.js'), 'utf8');
+  assert.equal(webPkg.version, rootPkg.version, 'web/package.json version must match root package.json');
+  assert.ok(swSrc.includes(`'grok-build-shell-v${rootPkg.version}'`), `sw.js CACHE_NAME must match grok-build-shell-v${rootPkg.version}`);
+
+  // 2. Push-SSRF allowlist unit + HTTP checks
+  const validSubs = [
+    'https://web.push.apple.com/Q123',
+    'https://fcm.googleapis.com/fcm/send/abc',
+    'https://updates.push.services.mozilla.com/wpush/v2/xyz',
+    'https://wns2-bl2p.notify.windows.com/w/?token=1',
+    'https://fcm.googleapis.com:443/fcm/send/abc',
+  ];
+  for (const ep of validSubs) {
+    assert.equal(webMod.isValidPushSubscription({ endpoint: ep, keys: { p256dh: 'p', auth: 'a' } }), true, `expected valid push endpoint: ${ep}`);
+  }
+  const rejectedSubs = [
+    'https://push.example/ok',
+    'https://127.0.0.1/push',
+    'https://[::1]/push',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://user:pass@fcm.googleapis.com/fcm/send/abc',
+    'https://fcm.googleapis.com:8443/fcm/send/abc',
+    'https://fcm.googleapis.com.evil.com/push',
+    'https://evil-fcm.googleapis.com/push',
+    'https://push.apple.com/bare-apex',
+    'http://fcm.googleapis.com/insecure',
+  ];
+  for (const ep of rejectedSubs) {
+    assert.equal(webMod.isValidPushSubscription({ endpoint: ep, keys: { p256dh: 'p', auth: 'a' } }), false, `expected rejected SSRF push endpoint: ${ep}`);
+  }
+
+  // 3. Rate limiting across non-pair /api/* endpoints + session TTL + CSRF-protected /api/auth/logout + SSE teardown
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v82-sec-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v82-sec-c-'));
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'v82-super-secret-token-9999',
+    trustProxy: true,
+    sessionTtlMs: 180,
+    maxSessions: 2,
+    spawn: () => makeFakeProc(),
+  });
+  const port = await app.start(0, 0);
+  try {
+    // 3a. 10 failed auth attempts on non-pair /api/* routes (status/message/events/session) trigger 429 on 11th request!
+    for (let i = 0; i < 10; i++) {
+      const target = i % 3 === 0 ? '/api/status' : (i % 3 === 1 ? '/api/auth/session' : '/api/events');
+      const r = await httpReq(port, {
+        path: target,
+        headers: { Host: `127.0.0.1:${port}`, 'X-Forwarded-For': '100.64.9.9', 'X-Grok-Token': `wrong-${i}` },
+      });
+      assert.ok(r.status === 401 || r.status === 403, `failed attempt ${i} on ${target} must be 401/403, got ${r.status}`);
+    }
+    const blocked = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Forwarded-For': '100.64.9.9', 'X-Grok-Token': app.token },
+    });
+    assert.equal(blocked.status, 429, 'non-pair /api/* brute force must trigger 429 across all /api/* endpoints');
+    assert.ok(Number(blocked.headers['retry-after']) >= 1);
+
+    // 3b. Push SSRF rejected over HTTP with 400
+    const badPushRes = await httpReq(port, {
+      method: 'POST',
+      path: '/api/push/subscribe',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpoint: 'https://169.254.169.254/metadata', keys: { p256dh: 'p1', auth: 'a1' } }),
+    });
+    assert.equal(badPushRes.status, 400);
+
+    // 3c. CSRF-protected POST /api/auth/logout revokes session, clears cookies, and closes SSE stream
+    const pair1 = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: app.token }),
+    });
+    assert.equal(pair1.status, 200);
+    const { csrfToken: csrf1 } = JSON.parse(pair1.body);
+    const cookies1 = extractCookies(pair1.headers['set-cookie']);
+
+    let sse1Ended = false;
+    const sse1 = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: '/api/events',
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header },
+      }, (res) => {
+        res.on('data', () => {});
+        res.on('end', () => { sse1Ended = true; });
+        resolve({ res, close: () => req.destroy() });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+    // Missing CSRF on logout -> 403
+    const badLogout = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header },
+    });
+    assert.equal(badLogout.status, 403, 'POST /api/auth/logout must enforce X-Grok-CSRF under cookie auth');
+
+    // Valid CSRF logout -> 200, Max-Age=0 cookies, SSE closed, cookie invalidated!
+    const okLogout = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header, 'X-Grok-CSRF': csrf1 },
+    });
+    assert.equal(okLogout.status, 200);
+    const clearCookies = extractCookies(okLogout.headers['set-cookie']);
+    assert.ok(clearCookies.raw.some((c) => c.startsWith('grok_sid=;') && /Max-Age=0/i.test(c)));
+    await waitFor(() => sse1Ended === true, 1500);
+    sse1.close();
+
+    const afterLogout = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header },
+    });
+    assert.equal(afterLogout.status, 401, 'revoked session cookie must be rejected after logout');
+
+    // 3d. Session eviction (maxSessions=2) closes evicted session's SSE stream
+    const pairA = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: app.token }),
+    });
+    const cookiesA = extractCookies(pairA.headers['set-cookie']);
+    let sseAEnded = false;
+    const sseA = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: '/api/events',
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookiesA.header },
+      }, (res) => {
+        res.on('data', () => {});
+        res.on('end', () => { sseAEnded = true; });
+        resolve({ res, close: () => req.destroy() });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    // Create 2 more sessions -> evicts session A (maxSessions=2)
+    await httpReq(port, { method: 'POST', path: '/api/auth', headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: app.token }) });
+    await httpReq(port, { method: 'POST', path: '/api/auth', headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ token: app.token }) });
+    await waitFor(() => sseAEnded === true, 1500);
+    sseA.close();
+
+    // 3e. Session TTL expiration rejects cookie and closes SSE stream
+    const pairTtl = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: app.token }),
+    });
+    const cookiesTtl = extractCookies(pairTtl.headers['set-cookie']);
+    let sseTtlEnded = false;
+    const sseTtl = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: '/api/events',
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookiesTtl.header },
+      }, (res) => {
+        res.on('data', () => {});
+        res.on('end', () => { sseTtlEnded = true; });
+        resolve({ res, close: () => req.destroy() });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    await new Promise((r) => setTimeout(r, 230));
+    const expiredStatus = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookiesTtl.header },
+    });
+    assert.equal(expiredStatus.status, 401, 'expired session must return 401');
+    await waitFor(() => sseTtlEnded === true, 1500);
+    sseTtl.close();
+  } finally {
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('pwa/bridge.js: pairDialog cancel guard, synchronous Notification.requestPermission with busy guard, and debounced iOS foreground reconnects', async () => {
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8');
+
+  // 1. #pairDialog blocks cancel while !authReady, and foreground reconnect burst collapses to 1 EventSource
+  const docListeners = {};
+  const winListeners = {};
+  const esUrls = [];
+  const esInstances = [];
+  let cancelPrevented = false;
+  const pairEls = {
+    pairDialog: {
+      open: false,
+      _ls: {},
+      classList: { add() {}, remove() {} },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
+      addEventListener(ev, fn) { this._ls[ev] = fn; },
+    },
+    pairTokenInput: { value: '', _ls: {}, focus() {}, addEventListener(ev, fn) { this._ls[ev] = fn; } },
+    pairSubmit: { _ls: {}, addEventListener(ev, fn) { this._ls[ev] = fn; } },
+    pairError: { textContent: '', classList: { add() {}, remove() {} } },
+    alertsBtn: {
+      disabled: false,
+      _ls: {},
+      _attrs: {},
+      classList: { add() {}, remove() {} },
+      setAttribute(k, v) { this._attrs[k] = v; },
+      addEventListener(ev, fn) { this._ls[ev] = fn; },
+    },
+  };
+
+  const callOrder = [];
+  let resolvePerm;
+  const fakeSub = { endpoint: 'https://web.push.apple.com/sub1', toJSON: () => ({ endpoint: 'https://web.push.apple.com/sub1', keys: { p256dh: 'p', auth: 'a' } }), unsubscribe: async () => {} };
+  let subscribed = false;
+
+  const sandbox = {
+    location: { search: '', pathname: '/', hash: '' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    URLSearchParams,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    Uint8Array,
+    Notification: {
+      permission: 'default',
+      requestPermission: () => {
+        callOrder.push('requestPermission');
+        return new Promise((r) => { resolvePerm = r; });
+      },
+    },
+    navigator: {
+      serviceWorker: {
+        register: async () => ({
+          pushManager: {
+            getSubscription: async () => {
+              callOrder.push('getSubscription');
+              return subscribed ? fakeSub : null;
+            },
+            subscribe: async () => {
+              callOrder.push('subscribe');
+              subscribed = true;
+              return fakeSub;
+            },
+          },
+        }),
+      },
+    },
+    EventSource: class {
+      constructor(u) { this.url = u; this.readyState = 1; esUrls.push(u); esInstances.push(this); }
+      close() { this.readyState = 2; }
+    },
+    document: {
+      cookie: '',
+      visibilityState: 'visible',
+      getElementById: (id) => pairEls[id] || null,
+      addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+    },
+    fetch: async (url) => {
+      if (url === '/api/auth/session' && !esInstances.length && !pairEls.pairDialog.open) {
+        return { ok: false, status: 401, json: async () => ({ ok: false }) };
+      }
+      if (url === '/api/auth') return { ok: true, status: 200, json: async () => ({ ok: true, csrfToken: 'c-sync' }) };
+      if (url === '/api/auth/session') return { ok: true, status: 200, json: async () => ({ ok: true, mode: 'cookie', csrfToken: 'c-sync' }) };
+      if (url === '/api/push/vapid-public-key') return { ok: true, status: 200, json: async () => ({ ok: true, enabled: true, publicKey: 'BElfakeVapidKey' }) };
+      if (url === '/api/push/subscribe') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    window: {
+      PushManager: function () {},
+      addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+      open() {},
+    },
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.PushManager = sandbox.window.PushManager;
+  vm.runInNewContext(bridgeSrc, sandbox, { filename: 'web/public/bridge.js' });
+  sandbox.window.acquireVsCodeApi();
+
+  await waitFor(() => pairEls.pairDialog.open === true);
+  // While !authReady, cancel event on #pairDialog MUST call preventDefault()
+  pairEls.pairDialog._ls.cancel({ preventDefault: () => { cancelPrevented = true; } });
+  assert.equal(cancelPrevented, true, 'pairDialog cancel must be prevented while !authReady');
+
+  // Complete pairing -> connects SSE & initializes push UI
+  pairEls.pairTokenInput.value = 'valid-token-for-bridge-test';
+  pairEls.pairSubmit._ls.click();
+  await waitFor(() => esUrls.length === 1 && typeof pairEls.alertsBtn._ls.click === 'function');
+
+  // Burst of visibilitychange + pageshow + online within <500ms collapses into 1 reconnect!
+  esInstances[0].onmessage({ lastEventId: 'b9:0:4', data: JSON.stringify({ type: 'state', state: { busy: false } }) });
+  (docListeners.visibilitychange || []).forEach((fn) => fn());
+  (winListeners.pageshow || []).forEach((fn) => fn({ persisted: true }));
+  (winListeners.online || []).forEach((fn) => fn());
+  assert.equal(esUrls.length, 2, 'iOS wake burst (visibilitychange + pageshow + online) must debounce to 1 reconnect');
+
+  // togglePushSubscription calls Notification.requestPermission() synchronously BEFORE pushManager, and ignores rapid double-clicks
+  callOrder.length = 0;
+  const p1 = pairEls.alertsBtn._ls.click();
+  // Immediately synchronously after click, requestPermission MUST already have been invoked (before getSubscription/subscribe!)
+  assert.deepEqual(callOrder, ['requestPermission'], 'Notification.requestPermission must run synchronously on click before pushManager awaits');
+  assert.equal(pairEls.alertsBtn.disabled, true, 'alerts button should be disabled while pushBusy');
+  // Rapid second click while in-flight is ignored by pushBusy guard
+  const p2 = pairEls.alertsBtn._ls.click();
+  assert.deepEqual(callOrder, ['requestPermission'], 'rapid second click must be ignored by pushBusy guard');
+  resolvePerm('granted');
+  await Promise.all([p1, p2]);
+  assert.deepEqual(callOrder, ['requestPermission', 'getSubscription', 'subscribe']);
+  assert.equal(pairEls.alertsBtn.disabled, false);
 });

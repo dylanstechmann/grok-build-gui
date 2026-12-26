@@ -1,6 +1,6 @@
 # Grok Build GUI (VS Code extension + Web / iPhone PWA)
 
-> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.1`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
+> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.2`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
 
 ## What it does
 
@@ -48,6 +48,15 @@
   `/skills`), immutable delta SSE catch-up (`<bootId>:<epoch>:<seq>`),
   opt-in VS Code Simple Browser framing (`--allow-simple-browser`), Tailscale
   Serve HTTPS support, and iOS 16.4+ Web Push / `--notify-webhook` alerts.
+- **Authenticated loopback Live Session IPC** (`lib/live-ipc.js`, `v0.8.1`/`v0.8.2`):
+  auto-starts on `127.0.0.1:0` in trusted VS Code workspaces (`onStartupFinished`)
+  and in `web/server.js --trust-workspace` so local control planes can observe
+  and drive active sessions via `~/.grok/gui-live/*.json`.
+- **`Grok Build` Output channel & container/remote hygiene**: structured
+  diagnostics in VS Code's `Grok Build` Output channel with automatic secret
+  redaction, Remote/Container `MACHINE_SETTINGS` isolation (`executablePath` and
+  `extraArgs` never inherit local host `globalValue`), and automatic UTF-8
+  locale + non-`cwd` `PATH` sanitization.
 
 ## Requirements
 
@@ -159,11 +168,18 @@ node web/server.js --cwd /workspace/<repo> --port 8765 --allow-simple-browser
 ```
 
 It prints a tokenized URL with a `#t=` fragment (and writes it atomically with
-mode `0600` to `~/.grok/gui-web-url`, unlinked on shutdown). The browser strips
-`#t=` (and legacy `?t=`) from the URL immediately, exchanges the token at
-`POST /api/auth` for an `HttpOnly; SameSite=Strict` session cookie (`grok_sid`)
-plus `X-Grok-CSRF` header, and automatically falls back to a per-tab
-`sessionStorage` token inside cross-site VS Code Simple Browser iframes.
+mode `0600` to `~/.grok/gui-web-url`, unlinked on shutdown). When an explicit
+`--token` or `--token-file` is supplied, the secret is never printed to stdout
+and `#t=` is omitted from `~/.grok/gui-web-url` (which records only the base
+`http://<host>:<port>/` URL). The browser strips `#t=` (and legacy `?t=`) from
+the URL immediately, exchanges the token at `POST /api/auth` for a 24-hour
+`HttpOnly; SameSite=Strict` session cookie (`grok_sid`) plus `X-Grok-CSRF`
+header (revocable via CSRF-protected `POST /api/auth/logout`), and
+automatically falls back to a per-tab `sessionStorage` token inside cross-site
+VS Code Simple Browser iframes. Query-string `?t=` token authentication is
+restricted strictly to `GET /api/events`; all other `/api/*` endpoints require
+session cookies (plus `X-Grok-CSRF` on mutations) or `X-Grok-Token` /
+`Authorization: Bearer`.
 
 ### Tailscale Serve + iPhone Home Screen PWA
 
@@ -209,13 +225,13 @@ tailscale serve --bg http://127.0.0.1:8765
 | `--cwd <path>` | `process.cwd()` | Working directory for `grok` turns |
 | `--port <n>` | `8765` | Listen port (auto-retries +10 on `EADDRINUSE`) |
 | `--bind <ip>` | `127.0.0.1` | Bind IP (non-loopback rejected without `--allowed-hosts`/`--public-origin`) |
-| `--token <str>` / `--token-file <path>` | random 32-hex | Access token (`>= 16` chars enforced) |
+| `--token <str>` / `--token-file <path>` | random 32-hex | Access token (`>= 16` chars enforced; omitted from stdout and `~/.grok/gui-web-url`) |
 | `--mode <mode>` | `bypassPermissions` | Explicit permission mode (fail-closed on invalid values; overrides saved state) |
 | `--allowed-hosts <csv>` | loopback only | Additional allowed `Host` headers |
-| `--public-origin <csv>` | same host only | Additional allowed `Origin` URLs (e.g. Tailscale Serve HTTPS origin) |
+| `--public-origin <csv>` | same host only | Additional allowed `Origin` URLs (e.g. Tailscale Serve HTTPS origin; rejects non-loopback `http://` downgrade) |
 | `--allow-simple-browser` | `false` | Omit `X-Frame-Options` and set CSP `frame-ancestors` for VS Code Simple Browser |
-| `--trust-workspace` | `false` | Enable workspace `<cwd>/.grok/skills/` and `<cwd>/.grok-build-history/` sync |
-| `--trust-proxy` | `false` | Trust `X-Forwarded-Proto` / `X-Forwarded-For` from loopback reverse proxy |
+| `--trust-workspace` | `false` | Enable workspace `<cwd>/.grok/skills/`, `<cwd>/.grok-build-history/` sync, and loopback Live IPC (`~/.grok/gui-live/*.json`) |
+| `--trust-proxy` | `false` | Trust rightmost `X-Forwarded-Proto` / `X-Forwarded-For` from loopback reverse proxy |
 | `--compact-model <id>` | CLI default | Model used for `/compact` and fork summaries |
 | `--max-history <n>` | `200` | Max saved conversations (`10`–`1000`) |
 | `--no-stream-partial` | streaming on | Disable `--include-partial-messages` |
@@ -226,14 +242,61 @@ Per-cwd web state persists atomically in `~/.grok/web-state/<sha256(cwd).slice(0
 (mode `0600`), importing read-only from legacy `~/.grok/gui-web-state.json` on
 first run.
 
+## Live Session IPC (`v0.8.1` / `v0.8.2`)
+
+To let local tools and companion control planes attach to a running Grok Build
+session without duplicating CLI turns, `lib/live-ipc.js` starts an
+authenticated, loopback-only (`127.0.0.1:0`) HTTP/SSE control server in:
+
+- **Trusted VS Code workspaces** (automatically on `onStartupFinished`, or when
+  workspace trust is later granted; automatically refreshes discovery on
+  `onDidChangeWorkspaceFolders`).
+- **Standalone Web mode** only when launched with `--trust-workspace`.
+
+### Discovery file
+
+Each active instance writes an atomic, symlink-checked, POSIX-UID-verified
+discovery JSON (`0700` dir, `0600` file) to:
+
+```text
+~/.grok/gui-live/<sha256(resolvedCwd).slice(0,16)>-<pid>.json
+```
+
+Schema (`version: 1`): `{ version, pid, port, token, cwd, mode, startedAt }`.
+Stale files from dead PIDs are pruned on startup, and shutdown unlinks only
+files still owned by the current PID and token.
+
+### Endpoints & authorization
+
+Every request enforces loopback `Host` and `Origin` headers plus
+`Authorization: Bearer <token>` or `X-Grok-Token: <token>`:
+
+| Endpoint | Behaviour |
+|---|---|
+| `GET /api/live/state` | Returns `{ ok, mode, cwd, busy, state, transcriptTail }` |
+| `GET /api/live/events` | SSE stream with `Last-Event-ID` / `?after=` ring-buffer replay (4 MiB buffer cap, 32-client cap, backpressure protection) |
+| `POST /api/live/send` | Sends a prompt or safe slash command (`403` if untrusted, `409` if busy, `415` non-JSON, `413` > 1 MB, `400` for UI-only or privilege-mutating slash commands `/settings`, `/config`, `/preferences`, `/prefs`, `/login`, `/logout`, `/always-approve`, `/yolo`, `/auto-review`, `/auto`, `/history`, `/export`, `/md`) |
+| `POST /api/live/stop` | Stops the active turn or summary (`403` if untrusted) |
+| `POST /api/live/new` | Clears and starts a new conversation (`403` if untrusted; `409` while busy unless `?force=true` or JSON `{ "force": true }`) |
+
 ## Security notes
 
-- **Workspace trust & setting scopes**: `executablePath` and `extraArgs` are
-  machine-scoped, `permissionMode` and `autoIncludeActiveFile` are
-  application-scoped, and workspace overrides for these keys are ignored. In
-  untrusted workspaces, Grok Build refuses to spawn the CLI, shows an untrusted
-  banner (preserving composer drafts), and skips loading repo `.grok/skills/`
-  and `.grok-build-history/`.
+- **Workspace trust, Remote `MACHINE_SETTINGS` & setting scopes**:
+  `executablePath` and `extraArgs` are machine-scoped (`MACHINE_SETTINGS` — in
+  Remote/Container VS Code hosts they never fall back to local host
+  `globalValue` when `globalRemoteValue` is unset), `permissionMode` and
+  `autoIncludeActiveFile` are application-scoped, and workspace overrides for
+  these keys are ignored. In untrusted workspaces, Grok Build refuses to spawn
+  the CLI, skips Live IPC, shows an untrusted banner (preserving composer
+  drafts), and skips loading repo `.grok/skills/` and `.grok-build-history/`.
+- **UTF-8 locale, `PATH` sanitization & secret-redacted logging**: child
+  processes and sign-in terminals prepend `~/.local/bin` and `~/.grok/bin`,
+  strip relative and current-working-directory `PATH` entries, and normalize
+  empty/`C`/`POSIX` locales to `C.UTF-8` (Linux) or `en_US.UTF-8` (macOS). Both
+  `web/server.js` and the VS Code `Grok Build` Output channel scrub `Bearer`,
+  `X-Grok-Token`, `X-Grok-CSRF`, `grok_sid`/`grok_csrf` cookies, and
+  `?t=` / `#t=` / `token=` / `code=` / `otp=` query/fragment parameters via
+  shared `redactSecrets()`.
 - **History, symlink & file safety**: `.grok-build-history/*.json` files are
   path-confined, opened with `O_NOFOLLOW` where available, strictly sanitized
   (allowlisted event kinds, recursive prototype-key stripping, truncated tool
@@ -244,13 +307,26 @@ first run.
 - **Webview & Web GUI hardening**: VS Code webviews use strict CSP, only the
   Settings webview can modify settings or clear history, and `chat.js` rejects
   cross-origin `postMessage` in web mode. `web/server.js` enforces `Host`/`Origin`
-  allowlists, strict `Content-Type` essence checks, `>= 16`-char tokens,
-  `POST /api/auth` sliding-window rate limiting (`10/60s` → `429 Retry-After`),
-  `HttpOnly; SameSite=Strict` cookies + `X-Grok-CSRF`, and `/media/` confinement.
+  allowlists (blocking non-loopback `http://` scheme downgrades for `https://`
+  `--public-origin` hosts), verifies loopback `remoteAddress` and rightmost
+  `X-Forwarded-Proto`/`X-Forwarded-For` under `--trust-proxy`, enforces strict
+  `Content-Type` essence checks, `>= 16`-char tokens, failed-attempt rate
+  limiting (`10/60s` → `429 Retry-After`) across all `/api/*` endpoints, `?t=`
+  restricted strictly to `GET /api/events`, 24-hour `HttpOnly; SameSite=Strict`
+  cookie sessions + `X-Grok-CSRF` + `POST /api/auth/logout` with immediate SSE
+  stream teardown on logout/expiration/eviction, Web Push endpoint host
+  allowlisting (`*.push.apple.com`, `fcm.googleapis.com`,
+  `*.push.services.mozilla.com`, `*.notify.windows.com` on port `443` with no
+  IP literals or userinfo), and `/media/` confinement.
 - Nothing about your account is stored by the extension; auth lives in
   `~/.grok/auth.json`, owned by the CLI.
 
 ## Version history
+
+### 0.8.2
+- **Web auth, SSRF & Live IPC security hardening**: enforced failed-attempt sliding-window rate limiting across all `/api/*` endpoints, restricted `?t=` query-string token auth strictly to `GET /api/events`, added 24-hour session TTL + CSRF-protected `POST /api/auth/logout` + automatic SSE teardown on logout/expiration/eviction, fixed `isAllowedOrigin` HTTPS scheme-downgrade checks and loopback rightmost `X-Forwarded-Proto` verification, restricted Web Push endpoints to known push providers on port 443, omitted `#t=` from `~/.grok/gui-web-url` when `--token`/`--token-file` is explicit, expanded shared `redactSecrets()` across `web/server.js`, `extension.js`, and `lib/live-ipc.js`, blocked `/always-approve`/`/yolo`/`/auto-review`/`/auto`/`/logout` on `/api/live/send`, enforced workspace trust on `/api/live/stop` and `/api/live/new`, required `force=true` on `/api/live/new` while busy (`409`), and added `version: 1` + secret-free operational logging to Live IPC.
+- **Performance, reliability & consistency**: eliminated per-delta `currentSnapshot()` overhead in `liveIpc.publish()` via lightweight `getEpoch`, deduplicated `extraArgs` lookup in `extension.js:currentState()`, routed Live IPC SSE replay through `writeSseFrame()` with a 4 MiB buffer byte cap and 32-client cap, nulled `liveIpc` on startup failure, refreshed Live IPC discovery on `onDidChangeWorkspaceFolders`, shared `tokensMatch` and `closeHttpServerGracefully` from `lib/live-ipc.js`, synchronized `web/server.js:loadHistoryEntry` with `historyQueue` + `loadHistorySeq` + tombstone checks, added synchronous `forking` duplicate-fork guards, parallelized bulk history deletes (bounded concurrency 8), and rescanned `.grok-build-history/` in `extension.js:clearAllHistory()`.
+- **UX, PWA & Playwright verification**: synced version `0.8.2` across `package.json`, `web/package.json`, and `web/public/sw.js`; improved signed-out Web welcome CTA (Copy command + Refresh status without clearing welcome on pre-turn notices, `🔑` icon on `#signIn`); guarded `#pairDialog` with `closedby="none"` + `cancel` prevention while unpaired; fixed iOS Web Push gesture ordering (`Notification.requestPermission()` synchronously before `pushManager` awaits) with busy guard; debounced iOS foreground reconnect bursts; added coarse-pointer `44px` `.slash-item` touch targets + pointer blur guard and light/dark `theme-color` meta tags; added real-Chromium Playwright audit (`test/playwright-audit.js`).
 
 ### 0.8.1
 - **Live IPC & summary cancellation races**: `lib/live-ipc.js` now awaits `onNew()`/`onStop()`/`onSend()` before replying `200 OK` so `POST /api/live/new` followed immediately by `POST /api/live/send` cannot race with `clear` events; `cancelActiveSummary()` in `extension.js` and `web/server.js` synchronously clears `summarizing = false` and guards summary `finally` blocks with an active-summary generation token so asynchronously exiting cancelled summaries never cause spurious `409 Conflict` rejections or clobber subsequent turns.
@@ -277,9 +353,15 @@ first run.
 ```bash
 npm test                           # unit + integration tests (node:test) + smoke test
 for f in extension.js lib/*.js media/*.js web/server.js web/public/*.js test/*.js; do node --check "$f"; done
+node test/playwright-audit.js      # optional real-Chromium desktop/300px-sidebar/iPhone audit
 npm run package                    # build zero-dependency .vsix
-code --install-extension grok-build-gui-0.8.1.vsix --force
+code --install-extension grok-build-gui-0.8.2.vsix --force
 ```
+
+> **Upgrading in VS Code / Dev Containers:** After running
+> `code --install-extension ... --force`, run **Command Palette →
+> `Developer: Reload Window`** whenever you are ready so VS Code activates the
+> updated extension bundle (no rebuild step required).
 
 `lib/events.js`, `lib/cli.js`, `lib/session.js`, `lib/history.js`, `lib/slash.js`,
 and `lib/live-ipc.js` have zero VS Code dependencies; `media/` holds the
@@ -287,6 +369,6 @@ webview (no build step, no runtime dependencies).
 
 ## Verification & Credits
 
-- **Agent-run automated checks:** `npm test` (`61/61` unit, reliability, security, UI, Web, and PWA tests against mocked CLI fixtures + `test/smoke.js`), syntax checks, and multi-lens AI code reviews.
-- **Owner-performed checks:** Interactive `grok` subscription usage inside VS Code and project direction/review.
+- **Agent-run automated checks:** `npm test` (unit, reliability, security, UI, Web, Live IPC, and PWA suites against mocked CLI fixtures + `test/smoke.js`), syntax checks (`node --check`), optional real-Chromium Playwright audits (`test/playwright-audit.js`), and multi-lens AI code reviews.
+- **Owner-performed checks:** Interactive `grok` subscription usage inside VS Code / iPhone PWA and project direction/review.
 - **Credits & attribution:** Built around the **Grok Build CLI** (xAI), **Visual Studio Code Extension API**, and **Node.js**, developed with AI coding assistance.

@@ -15,6 +15,7 @@ const {
   resolveBinary: resolveBinaryPath,
   buildChildEnv,
   terminalEnv,
+  redactSecrets,
   isSafeCliValue,
   isSafeSessionId,
   parseModelsOutput,
@@ -53,6 +54,7 @@ const {
   titleFromTranscript,
   writeHistoryFile: writeHistoryFileOnDisk,
   deleteHistoryFile: deleteHistoryFileOnDisk,
+  deleteHistoryFiles: deleteHistoryFilesOnDisk,
   readHistoryFileById: readHistoryFileOnDisk,
   scanHistoryMetadata,
 } = require('./lib/history');
@@ -113,6 +115,7 @@ let pendingPrefill = '';
 let activeTurn = null;
 let running = false;
 let summarizing = false;
+let forking = false;
 let activeSummaryHandle = null;
 let activeSummaryToken = 0;
 let activeTurnId = 0;
@@ -151,25 +154,28 @@ let persistTimer = null;
 
 function logInfo(msg) {
   if (!logger) return;
+  const safe = redactSecrets(msg);
   try {
-    if (typeof logger.info === 'function') logger.info(msg);
-    else if (typeof logger.appendLine === 'function') logger.appendLine(`[INFO] ${msg}`);
+    if (typeof logger.info === 'function') logger.info(safe);
+    else if (typeof logger.appendLine === 'function') logger.appendLine(`[INFO] ${safe}`);
   } catch (_) { /* ignore */ }
 }
 
 function logWarn(msg) {
   if (!logger) return;
+  const safe = redactSecrets(msg);
   try {
-    if (typeof logger.warn === 'function') logger.warn(msg);
-    else if (typeof logger.appendLine === 'function') logger.appendLine(`[WARN] ${msg}`);
+    if (typeof logger.warn === 'function') logger.warn(safe);
+    else if (typeof logger.appendLine === 'function') logger.appendLine(`[WARN] ${safe}`);
   } catch (_) { /* ignore */ }
 }
 
 function logError(msg) {
   if (!logger) return;
+  const safe = redactSecrets(msg);
   try {
-    if (typeof logger.error === 'function') logger.error(msg);
-    else if (typeof logger.appendLine === 'function') logger.appendLine(`[ERROR] ${msg}`);
+    if (typeof logger.error === 'function') logger.error(safe);
+    else if (typeof logger.appendLine === 'function') logger.appendLine(`[ERROR] ${safe}`);
   } catch (_) { /* ignore */ }
 }
 
@@ -372,7 +378,7 @@ async function trimHistoryToLimitInternal() {
   const limit = maxHistoryLimit();
   if (conversations.length <= limit) return false;
   conversations.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  let removedAny = false;
+  const removedIds = [];
   while (conversations.length > limit) {
     // Pass 1: oldest unpinned non-active conversation.
     let dropIdx = -1;
@@ -394,13 +400,23 @@ async function trimHistoryToLimitInternal() {
     if (dropIdx === -1) dropIdx = conversations.length - 1;
     const [removed] = conversations.splice(dropIdx, 1);
     if (removed) {
-      removedAny = true;
       deletedHistoryIds.add(removed.id);
+      transcriptCache.delete(removed.id);
+      legacyTranscripts.delete(removed.id);
       historyMutationGen++;
-      await deleteHistoryFileInternal(removed.id);
+      removedIds.push(removed.id);
     }
   }
-  return removedAny;
+  if (removedIds.length > 0) {
+    await deleteHistoryFilesOnDisk({
+      ids: removedIds,
+      cwd: workspaceCwd(),
+      trusted: isWorkspaceTrusted(),
+      concurrency: 8,
+      logger: extLogger,
+    });
+  }
+  return removedIds.length > 0;
 }
 
 function ensureDurableHistoryMerged() {
@@ -565,7 +581,7 @@ async function saveConversationToHistory(sessionId, sourceTranscript, opts) {
 
 async function resolveFullEntry(id) {
   const sid = String(id || '');
-  if (!SAFE_ID_RE.test(sid)) return null;
+  if (!SAFE_ID_RE.test(sid) || deletedHistoryIds.has(sid)) return null;
   const meta = conversations.find((c) => c.id === sid) || null;
   const cached = transcriptCache.get(sid);
   if (meta && cached) {
@@ -580,6 +596,7 @@ async function resolveFullEntry(id) {
   }
   const fromDisk = await readHistoryFileById(sid, workspaceCwd());
   if (fromDisk) {
+    if (deletedHistoryIds.has(sid)) return null;
     if (fromDisk.transcript) cacheTranscript(sid, fromDisk.transcript);
     return meta ? { ...fromDisk, pinned: meta.pinned === true } : fromDisk;
   }
@@ -668,9 +685,37 @@ async function deleteHistoryEntry(id) {
 async function clearAllHistory() {
   await ensureDurableHistoryMerged();
   return enqueueHistoryOp(async () => {
+    const idsToDelete = new Set();
     for (const entry of conversations) {
-      deletedHistoryIds.add(entry.id);
-      await deleteHistoryFileInternal(entry.id);
+      if (entry && entry.id) {
+        deletedHistoryIds.add(entry.id);
+        idsToDelete.add(entry.id);
+      }
+    }
+    if (isWorkspaceTrusted()) {
+      try {
+        const onDisk = await scanHistoryMetadata({
+          cwd: workspaceCwd(),
+          trusted: true,
+          concurrency: 8,
+          logger: extLogger,
+        });
+        for (const f of onDisk) {
+          if (f && f.id) {
+            deletedHistoryIds.add(f.id);
+            idsToDelete.add(f.id);
+          }
+        }
+      } catch (_) { /* best-effort */ }
+    }
+    if (idsToDelete.size > 0) {
+      await deleteHistoryFilesOnDisk({
+        ids: Array.from(idsToDelete),
+        cwd: workspaceCwd(),
+        trusted: isWorkspaceTrusted(),
+        concurrency: 8,
+        logger: extLogger,
+      });
     }
     historyMutationGen++;
     conversations = [];
@@ -1176,42 +1221,50 @@ async function togglePin(id) {
 }
 
 async function forkConversation(id) {
-  if (summarizing) {
-    postChat({ type: 'event', event: { kind: 'addNotice', text: 'A summary is already in progress. Wait for it to finish or stop it before forking.' } });
+  if (summarizing || forking) {
+    postChat({ type: 'event', event: { kind: 'addNotice', text: 'A summary or fork is already in progress. Wait for it to finish or stop it before forking.' } });
     return;
   }
-  await ensureDurableHistoryMerged();
-  const entry = await resolveFullEntry(id);
-  if (!entry) return;
-  const now = new Date().toISOString();
-  const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
-  const snap = sanitizeTranscriptEvents(entry.transcript || []);
-  const forked = {
-    id: crypto.randomUUID(),
-    title: `${baseTitle} (fork)`,
-    preview: entry.preview || summarizeTranscriptForPreview(snap),
-    createdAt: now,
-    updatedAt: now,
-    sessionId: null,
-    pinned: false,
-    turnCount: snap.filter((e) => e.kind === 'turn_start').length,
-    transcript: snap,
-  };
+  forking = true;
+  let forked = null;
+  let snap = null;
+  try {
+    await ensureDurableHistoryMerged();
+    const entry = await resolveFullEntry(id);
+    if (!entry) return;
+    const now = new Date().toISOString();
+    const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
+    snap = sanitizeTranscriptEvents(entry.transcript || []);
+    forked = {
+      id: crypto.randomUUID(),
+      title: `${baseTitle} (fork)`,
+      preview: entry.preview || summarizeTranscriptForPreview(snap),
+      createdAt: now,
+      updatedAt: now,
+      sessionId: null,
+      pinned: false,
+      turnCount: snap.filter((e) => e.kind === 'turn_start').length,
+      transcript: snap,
+    };
 
-  await enqueueHistoryOp(async () => {
-    // Set activeConversationId BEFORE trimming so the newly forked conversation is never evicted.
-    activeConversationId = forked.id;
-    historyMutationGen++;
-    cacheTranscript(forked.id, snap);
-    conversations.unshift(historyMetadata(forked));
-    await trimHistoryToLimitInternal();
-    await writeHistoryFileInternal(forked);
-    await persistConversationMetadata();
-    await persistActiveConversationId();
-  });
+    await enqueueHistoryOp(async () => {
+      // Set activeConversationId BEFORE trimming so the newly forked conversation is never evicted.
+      activeConversationId = forked.id;
+      historyMutationGen++;
+      cacheTranscript(forked.id, snap);
+      conversations.unshift(historyMetadata(forked));
+      await trimHistoryToLimitInternal();
+      await writeHistoryFileInternal(forked);
+      await persistConversationMetadata();
+      await persistActiveConversationId();
+    });
 
-  await loadHistoryEntry(forked.id, { resetContextBar: true });
-  broadcastHistory();
+    await loadHistoryEntry(forked.id, { resetContextBar: true });
+    broadcastHistory();
+  } finally {
+    forking = false;
+  }
+  if (!forked) return;
 
   if (!isWorkspaceTrusted()) {
     postChat({ type: 'event', event: { kind: 'addNotice', text: 'Fork created (workspace untrusted — skipping automatic summary call).' } });
@@ -1384,6 +1437,7 @@ function isSecretFilePath(filePath) {
 function currentState() {
   const configuredModel = String(getSetting('defaultModel', '') || '').trim();
   const effectiveModel = configuredModel || cliInfo.defaultModel || '';
+  const rawExtraArgs = getSetting('extraArgs', []);
   return {
     model: effectiveModel,
     configuredModel,
@@ -1400,7 +1454,7 @@ function currentState() {
     trusted: isWorkspaceTrusted(),
     sessionStats,
     executablePath: getSetting('executablePath', '') || '',
-    extraArgs: Array.isArray(getSetting('extraArgs', [])) ? getSetting('extraArgs', []) : [],
+    extraArgs: Array.isArray(rawExtraArgs) ? rawExtraArgs : [],
     cliVersion: cliInfo.version || '',
     cliChecked: cliInfo.checked === true,
     autoIncludeActiveFile: getSetting('autoIncludeActiveFile', false) === true,
@@ -2558,6 +2612,7 @@ function startLiveIpcIfTrusted() {
     cwd: () => workspaceCwd(),
     isTrusted: () => isWorkspaceTrusted(),
     logger: extLogger,
+    getEpoch: () => conversationEpoch,
     getState: () => ({
       mode: 'vscode',
       cwd: workspaceCwd(),
@@ -2573,6 +2628,7 @@ function startLiveIpcIfTrusted() {
   });
   liveIpc = instance;
   instance.start().catch((err) => {
+    if (liveIpc === instance) liveIpc = null;
     logWarn(`Live IPC server failed to start: ${(err && err.message) || String(err)}`);
   });
 }
@@ -2581,6 +2637,7 @@ function activate(context) {
   ctx = context;
   extensionUri = context.extensionUri;
   liveIpc = null;
+  forking = false;
   historyMerged = false;
   historyMergePromise = null;
   historyRequested = false;
@@ -2756,6 +2813,18 @@ function activate(context) {
     }));
   }
 
+  if (typeof vscode.workspace.onDidChangeWorkspaceFolders === 'function') {
+    disposables.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (liveIpc && typeof liveIpc.refreshDiscovery === 'function') {
+        liveIpc.refreshDiscovery();
+      }
+      if (isWorkspaceTrusted()) {
+        registerSkills().catch((err) => logWarn(`Skill discovery on workspace change failed: ${(err && err.message) || String(err)}`));
+      }
+      refreshUi();
+    }));
+  }
+
   context.subscriptions.push(...disposables);
 
   updateStatusBar();
@@ -2795,6 +2864,7 @@ function deactivate() {
   // Reset module globals cleanly.
   activeSummaryToken++;
   summarizing = false;
+  forking = false;
   running = false;
   activeTurn = null;
   activeSummaryHandle = null;

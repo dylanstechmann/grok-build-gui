@@ -6,8 +6,10 @@
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="Grok Build" />
-<meta name="theme-color" content="#181818" />
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8f8f8" />
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#181818" />
 <link rel="manifest" href="/manifest.json" />
+<link rel="icon" type="image/png" href="/public/icon-192.png" />
 <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
 <link rel="stylesheet" href="/public/theme.css" />
 <link rel="stylesheet" href="/media/chat.css" />
@@ -29,7 +31,7 @@
       <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
       <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
       <button id="alertsBtn" type="button" class="icon hidden" title="Enable Alerts" aria-label="Enable Alerts">🔔</button>
-      <button id="signIn" type="button" class="icon" title="Sign in / re-auth" aria-label="Sign in instructions">⟲</button>
+      <button id="signIn" type="button" class="icon" title="Sign in / re-auth" aria-label="Sign in instructions">🔑</button>
       <button id="settings" type="button" class="icon" title="Settings" aria-label="Settings info">⚙</button>
     </div>
   </header>
@@ -46,7 +48,7 @@
     </div>
     <div class="hint muted" id="hint">Local web GUI — no VS Code reload needed</div>
   </footer>
-  <dialog id="pairDialog" class="pair-dialog" aria-labelledby="pairDialogTitle">
+  <dialog id="pairDialog" class="pair-dialog" closedby="none" aria-labelledby="pairDialogTitle">
     <h2 id="pairDialogTitle">Pair this device</h2>
     <p class="muted">Enter the access token printed by <code>grok-build-gui/web/server.js</code> (saved in <code>~/.grok/gui-web-url</code>) to sign in.</p>
     <label for="pairTokenInput">Access token

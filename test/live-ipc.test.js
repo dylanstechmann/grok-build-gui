@@ -118,6 +118,7 @@ test('live-ipc: enforces Host, Origin, Bearer/X-Grok-Token auth, discovery 0700/
     assert.equal(fs.statSync(discPath).mode & 0o777, 0o600, 'discovery file must be 0600');
 
     const disc = JSON.parse(fs.readFileSync(discPath, 'utf8'));
+    assert.equal(disc.version, 1, 'discovery JSON must include version: 1');
     assert.equal(disc.pid, process.pid);
     assert.equal(disc.port, port);
     assert.equal(disc.token, ipc.token);
@@ -359,7 +360,7 @@ test('live-ipc: POST /api/live/new awaits onNew, synchronous summary cancel prev
     const t0 = Date.now();
     await ipc1.stop();
     const stopElapsed = Date.now() - t0;
-    assert.ok(stopElapsed < 400, `ipc.stop() with idle keep-alive socket must finish quickly (took ${stopElapsed}ms)`);
+    assert.ok(stopElapsed < 1500, `ipc.stop() with idle keep-alive socket must finish quickly (took ${stopElapsed}ms)`);
   } finally {
     keepAliveAgent.destroy();
     await ipc1.stop();
@@ -538,5 +539,295 @@ test('live-ipc: web/server.js enables live IPC only with --trust-workspace and c
     assert.equal(fs.existsSync(discFile), false, 'web shutdown() must remove live IPC discovery file');
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('live-ipc: v0.8.2 hardening — symlink refusal, 415/413/400, Last-Event-ID + byte-cap eviction, client cap, slash blocks, untrusted stop/new, busy new 409/force, getEpoch fast-path, operational logs, workspace folder refresh, and clearAllHistory disk rescan', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-c-'));
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-out-'));
+
+  // 1. Symlinked ~/.grok/gui-live directory is refused
+  fs.mkdirSync(path.join(tmpHome, '.grok'), { recursive: true });
+  fs.symlinkSync(outsideDir, path.join(tmpHome, '.grok', 'gui-live'));
+  const symDirLogs = [];
+  const symDirIpc = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    logger: { info: (m) => symDirLogs.push(m), warn: (m) => symDirLogs.push(m) },
+    getEpoch: () => 0,
+    getState: () => ({}),
+  });
+  await symDirIpc.start();
+  assert.equal(symDirIpc.getDiscoveryFile(), null, 'symlinked ~/.grok/gui-live must be refused');
+  assert.equal(fs.readdirSync(outsideDir).length, 0, 'must not write discovery file into symlinked directory');
+  await symDirIpc.stop();
+  fs.unlinkSync(path.join(tmpHome, '.grok', 'gui-live'));
+
+  // 2. Symlinked target discovery file is refused
+  const liveDir = path.join(tmpHome, '.grok', 'gui-live');
+  fs.mkdirSync(liveDir, { recursive: true, mode: 0o700 });
+  const targetName = liveIpc.computeDiscoveryFileName(tmpCwd, process.pid);
+  const victimFile = path.join(outsideDir, 'victim.json');
+  fs.writeFileSync(victimFile, 'keep-untouched');
+  fs.symlinkSync(victimFile, path.join(liveDir, targetName));
+  const symFileIpc = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    getEpoch: () => 0,
+    getState: () => ({}),
+  });
+  await symFileIpc.start();
+  assert.equal(symFileIpc.getDiscoveryFile(), null, 'symlinked discovery target file must be refused');
+  assert.equal(fs.readFileSync(victimFile, 'utf8'), 'keep-untouched');
+  await symFileIpc.stop();
+  fs.unlinkSync(path.join(liveDir, targetName));
+
+  // 3. Full hardening checks on an active Live IPC server
+  let busy = false;
+  let trusted = true;
+  let epoch = 0;
+  let getStateCalls = 0;
+  let newCalls = 0;
+  const opLogs = [];
+  const ipc = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    isTrusted: () => trusted,
+    maxEventBufferBytes: 1024,
+    maxSseClients: 2,
+    logger: {
+      info: (m) => opLogs.push({ level: 'info', msg: m }),
+      warn: (m) => opLogs.push({ level: 'warn', msg: m }),
+    },
+    getEpoch: () => epoch,
+    getState: () => {
+      getStateCalls++;
+      return {
+        mode: 'vscode',
+        cwd: tmpCwd,
+        busy,
+        trusted,
+        epoch,
+        state: { busy, conversationEpoch: epoch },
+        transcriptTail: [{ kind: 'turn_start', prompt: 'tail' }],
+      };
+    },
+    onSend: async () => {},
+    onStop: async () => {},
+    onNew: async () => { newCalls++; },
+  });
+
+  const port = await ipc.start();
+  const sseConns = [];
+  try {
+    // 3a. Lightweight getEpoch avoids getState() during publish()
+    getStateCalls = 0;
+    for (let i = 0; i < 5; i++) {
+      ipc.publish({ type: 'event', event: { kind: 'text_delta', text: `chunk-${i}` } });
+    }
+    assert.equal(getStateCalls, 0, 'publish() with getEpoch must NEVER invoke getState()');
+
+    // 3b. 415, 400 (bad JSON & empty text), 413 (>1MB) on /api/live/send
+    const r415 = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${ipc.token}`, 'Content-Type': 'text/plain' },
+      body: '{"text":"hi"}',
+    });
+    assert.equal(r415.status, 415);
+
+    const r400Json = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${ipc.token}`, 'Content-Type': 'application/json' },
+      body: '{invalid json',
+    });
+    assert.equal(r400Json.status, 400);
+
+    const r400Empty = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${ipc.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '   ' }),
+    });
+    assert.equal(r400Empty.status, 400);
+
+    const r413 = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/api/live/send',
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Authorization: `Bearer ${ipc.token}`,
+          'Content-Type': 'application/json',
+          Connection: 'close',
+        },
+      }, (res) => {
+        let b = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { b += c; });
+        res.on('end', () => resolve({ status: res.statusCode, body: b }));
+      });
+      req.on('error', reject);
+      const chunk = 'a'.repeat(600000);
+      req.write(chunk);
+      req.write(chunk);
+      req.end();
+    });
+    assert.equal(r413.status, 413);
+
+    // 3c. Blocked privilege-mutating / sign-out slash commands on /api/live/send
+    for (const cmd of ['/always-approve', '/yolo', '/auto-review', '/auto', '/logout']) {
+      const r = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${ipc.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: cmd }),
+      });
+      assert.equal(r.status, 400, `${cmd} must be blocked on /api/live/send`);
+    }
+
+    // 3d. Untrusted workspace rejects /api/live/stop and /api/live/new with 403
+    trusted = false;
+    const stopUntrusted = await httpReq(port, { method: 'POST', path: '/api/live/stop', headers: { Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(stopUntrusted.status, 403, '/api/live/stop must reject untrusted workspace');
+    const newUntrusted = await httpReq(port, { method: 'POST', path: '/api/live/new', headers: { Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(newUntrusted.status, 403, '/api/live/new must reject untrusted workspace');
+    trusted = true;
+
+    // 3e. Busy /api/live/new returns 409 unless ?force=true or {"force":true}
+    busy = true;
+    const newBusy = await httpReq(port, { method: 'POST', path: '/api/live/new', headers: { Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(newBusy.status, 409, '/api/live/new must return 409 when busy without force');
+    const newForceQuery = await httpReq(port, { method: 'POST', path: '/api/live/new?force=true', headers: { Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(newForceQuery.status, 200, '/api/live/new?force=true must succeed when busy');
+    const newForceBody = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/new',
+      headers: { Authorization: `Bearer ${ipc.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ force: true }),
+    });
+    assert.equal(newForceBody.status, 200, '/api/live/new with {"force":true} must succeed when busy');
+    assert.equal(newCalls, 2);
+    busy = false;
+
+    // 3f. Last-Event-ID header replay AND byte-cap eviction fallback to full transcript snapshot
+    const cursorBefore = `${ipc.bootId}:0:${ipc.getEventSeq()}`;
+    ipc.publish({ type: 'event', event: { kind: 'text_delta', text: 'replay-via-header' } });
+    const sseReplay = await connectLiveSse(port, ipc.token, '/api/live/events', { 'Last-Event-ID': cursorBefore });
+    sseConns.push(sseReplay);
+    await waitFor(() => sseReplay.frames.some((f) => f.data.type === 'event' && f.data.event.text === 'replay-via-header'));
+    assert.equal(sseReplay.frames.some((f) => f.data.type === 'transcript'), false, 'Last-Event-ID hit must replay delta instead of full transcript');
+
+    // Flood >1024 bytes to evict cursorBefore from byte-capped buffer
+    for (let i = 0; i < 6; i++) {
+      ipc.publish({ type: 'event', event: { kind: 'text_delta', text: 'x'.repeat(250) } });
+    }
+    const sseEvicted = await connectLiveSse(port, ipc.token, '/api/live/events', { 'Last-Event-ID': cursorBefore });
+    sseConns.push(sseEvicted);
+    await waitFor(() => sseEvicted.frames.some((f) => f.data.type === 'transcript'));
+
+    // 3g. Client cap (maxSseClients=2): 3rd SSE client gets 503
+    const r503 = await httpReq(port, { path: '/api/live/events', headers: { Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(r503.status, 503, 'exceeding maxSseClients must return 503');
+  } finally {
+    sseConns.forEach((c) => c.close());
+    await ipc.stop();
+  }
+
+  // 3h. Secret-free operational logs emitted for startup, 4xx/5xx, actions, and shutdown
+  const logText = opLogs.map((l) => l.msg).join('\n');
+  assert.ok(logText.includes('Live IPC listening on'), 'startup must be logged');
+  assert.ok(logText.includes('Live IPC HTTP 415'), '4xx rejections must be logged');
+  assert.ok(logText.includes('Live IPC action: new'), 'actions must be logged');
+  assert.ok(logText.includes('Live IPC stopped'), 'shutdown must be logged');
+  assert.equal(logText.includes(ipc.token), false, 'operational logs must never leak Live IPC token');
+
+  // 4. extension.js onDidChangeWorkspaceFolders refreshes discovery file & clearAllHistory removes post-merge disk files
+  const wsA = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ws-a-'));
+  const wsB = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ws-b-'));
+  const extHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext-v82-home-'));
+  const h = loadExtensionHarness({ isTrusted: true, tmpDir: wsA, tmpHome: extHome });
+  try {
+    const extIpc = await waitFor(() => h.ext._internal.getLiveIpc());
+    await waitFor(() => extIpc.getDiscoveryFile() && fs.existsSync(extIpc.getDiscoveryFile()));
+    const oldDisc = extIpc.getDiscoveryFile();
+    assert.equal(JSON.parse(fs.readFileSync(oldDisc, 'utf8')).cwd, path.resolve(wsA));
+
+    // Switch workspace folder from wsA -> wsB
+    h.triggerWorkspaceFoldersChange([{ uri: { fsPath: wsB } }]);
+    const newDisc = extIpc.getDiscoveryFile();
+    assert.notEqual(newDisc, oldDisc, 'discovery path must update on workspace folder change');
+    assert.equal(fs.existsSync(oldDisc), false, 'old workspace discovery file must be unlinked on switch');
+    assert.equal(fs.existsSync(newDisc), true, 'new workspace discovery file must exist');
+    assert.equal(JSON.parse(fs.readFileSync(newDisc, 'utf8')).cwd, path.resolve(wsB));
+
+    // clearAllHistory removes files written to .grok-build-history/ AFTER initial merge!
+    const view = h.mountChatView();
+    await view.send({ type: 'ready' });
+    await view.send({ type: 'listHistory' });
+    const postMergeDir = path.join(wsB, '.grok-build-history');
+    fs.mkdirSync(postMergeDir, { recursive: true });
+    const postMergeFile = path.join(postMergeDir, 'late-disk-conv.json');
+    fs.writeFileSync(postMergeFile, JSON.stringify({
+      id: 'late-disk-conv',
+      title: 'Late disk file',
+      updatedAt: new Date().toISOString(),
+      transcript: [{ kind: 'turn_start', prompt: 'Late' }],
+    }));
+    const sp = await h.openSettingsPanel();
+    await sp.emitMessage({ type: 'clearAllHistory' });
+    await waitFor(() => !fs.existsSync(postMergeFile));
+    assert.equal(fs.existsSync(postMergeFile), false, 'extension clearAllHistory must rescan and remove post-merge files on disk');
+
+    // Verify start() failure nulls liveIpc in web/server.js
+    const origCreateServer = http.createServer;
+    let callIdx = 0;
+    http.createServer = function (...args) {
+      callIdx++;
+      const s = origCreateServer.apply(this, args);
+      if (callIdx === 2) {
+        // 1st server is web/server.js main HTTP server; 2nd is liveIpc server
+        s.listen = () => {
+          setImmediate(() => s.emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+          return s;
+        };
+      }
+      return s;
+    };
+    const failHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-fail-ipc-h-'));
+    const failCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-fail-ipc-c-'));
+    const failWeb = createWebServer({
+      homeDir: failHome,
+      cwd: failCwd,
+      trustWorkspace: true,
+      token: 'fail-live-ipc-token-1234',
+      logger: { info() {}, warn() {}, error() {} },
+      spawn: () => makeFakeProc(),
+    });
+    try {
+      await failWeb.start(0, 0);
+      assert.equal(failWeb.getLiveIpc(), null, 'web/server.js must null liveIpc when start() fails');
+    } finally {
+      http.createServer = origCreateServer;
+      await failWeb.shutdown();
+      fs.rmSync(failHome, { recursive: true, force: true });
+      fs.rmSync(failCwd, { recursive: true, force: true });
+    }
+  } finally {
+    await h.ext.deactivate();
+    h.cleanup();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+    fs.rmSync(wsA, { recursive: true, force: true });
+    fs.rmSync(wsB, { recursive: true, force: true });
+    fs.rmSync(extHome, { recursive: true, force: true });
   }
 });

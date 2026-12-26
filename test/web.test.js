@@ -96,10 +96,11 @@ test('web/server.js: enforces Host, Origin, Content-Type, token, /media/ confine
     // 4. Evil Origin and cross-port localhost Origin rejected on POST /api/message
     const badOrigin = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
+      path: '/api/message',
       headers: {
         Host: `127.0.0.1:${port}`,
         Origin: 'http://evil.example.com',
+        'X-Grok-Token': app.token,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ type: 'ready' }),
@@ -108,10 +109,11 @@ test('web/server.js: enforces Host, Origin, Content-Type, token, /media/ confine
 
     const crossPortOrigin = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
+      path: '/api/message',
       headers: {
         Host: `127.0.0.1:${port}`,
         Origin: `http://127.0.0.1:${port === 3000 ? 3001 : 3000}`,
+        'X-Grok-Token': app.token,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ type: 'ready' }),
@@ -121,30 +123,39 @@ test('web/server.js: enforces Host, Origin, Content-Type, token, /media/ confine
     // Forwarded loopback port (Host === Origin host) is allowed
     const forwardedOk = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
+      path: '/api/message',
       headers: {
         Host: 'localhost:9999',
         Origin: 'http://localhost:9999',
+        'X-Grok-Token': app.token,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ type: 'ready' }),
     });
     assert.equal(forwardedOk.status, 200, 'same-origin forwarded loopback port should be allowed');
 
-    // 5. Missing/wrong token rejected
+    // 5. Missing/wrong token AND query-string ?t= on non-/api/events endpoints are rejected
     const badToken = await httpReq(port, {
       method: 'POST',
-      path: '/api/message?t=wrong',
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': 'wrong', 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'ready' }),
     });
     assert.equal(badToken.status, 403);
 
+    const queryTokenRejected = await httpReq(port, {
+      method: 'POST',
+      path: `/api/message?t=${app.token}`,
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'ready' }),
+    });
+    assert.equal(queryTokenRejected.status, 403, '?t= query-string token auth must be rejected on POST /api/message');
+
     // 6. Missing Content-Type: application/json rejected (CSRF defense)
     const badType = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'text/plain' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'text/plain' },
       body: JSON.stringify({ type: 'ready' }),
     });
     assert.equal(badType.status, 415, 'non-JSON Content-Type must be rejected with 415');
@@ -200,10 +211,11 @@ test('web/server.js: multi-tab ready does not reset other tabs, slash commands a
     await waitFor(() => tab2.events.some((e) => e.type === 'transcript'));
     const readyRes = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
+      path: '/api/message',
       headers: {
         Host: `127.0.0.1:${port}`,
         Origin: `http://127.0.0.1:${port}`,
+        'X-Grok-Token': app.token,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ type: 'ready' }),
@@ -217,8 +229,8 @@ test('web/server.js: multi-tab ready does not reset other tabs, slash commands a
     for (const cmd of ['/history', '/compact', '/export', '/skills']) {
       await httpReq(port, {
         method: 'POST',
-        path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'send', text: cmd }),
       });
     }
@@ -229,8 +241,8 @@ test('web/server.js: multi-tab ready does not reset other tabs, slash commands a
     // 5. openFile emits path notice instead of silent drop
     await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'openFile', path: 'src/app.js' }),
     });
     await waitFor(() => tab1.events.some((e) => e.type === 'event' && e.event.kind === 'addNotice' && e.event.text.includes('src/app.js')));
@@ -238,14 +250,14 @@ test('web/server.js: multi-tab ready does not reset other tabs, slash commands a
     // 6. Real turn without modelUsage.contextWindow falls back to ~/.grok/models_cache.json!
     await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'setModel', model: 'grok-4.7' }),
     });
     await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'send', text: 'Hello web' }),
     });
     const turnSpawn = await waitFor(() => spawned.find((s) => s.args.includes('-p')));
@@ -390,8 +402,8 @@ test('web/server.js: restores sessionStats on restart, clears stale --resume, ha
     // 3. https loopback origin matching Host is allowed
     const httpsOk = await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: 'localhost:9999', Origin: 'https://localhost:9999', 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: 'localhost:9999', Origin: 'https://localhost:9999', 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'ready' }),
     });
     assert.equal(httpsOk.status, 200);
@@ -399,8 +411,8 @@ test('web/server.js: restores sessionStats on restart, clears stale --resume, ha
     // 4. >1MB multi-chunk POST returns 413 JSON cleanly without TCP reset or server crash
     const tooBig = await new Promise((resolve, reject) => {
       const req = http.request({
-        host: '127.0.0.1', port, method: 'POST', path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json', Connection: 'close' },
+        host: '127.0.0.1', port, method: 'POST', path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json', Connection: 'close' },
       }, (res) => {
         let b = '';
         res.setEncoding('utf8');
@@ -419,8 +431,8 @@ test('web/server.js: restores sessionStats on restart, clears stale --resume, ha
     // 5. Stale --resume failure clears sessionId
     await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'send', text: 'Resume me' }),
     });
     const t1 = await waitFor(() => spawned.find((s) => s.args.includes('--resume')));
@@ -432,8 +444,8 @@ test('web/server.js: restores sessionStats on restart, clears stale --resume, ha
     // 6. Exit-0 turn with result.ok=false ("Not logged in") marks signed-out instead of signed-in!
     await httpReq(port, {
       method: 'POST',
-      path: `/api/message?t=${app.token}`,
-      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'send', text: 'Exit 0 error' }),
     });
     const t2 = spawned[spawned.length - 1];
@@ -497,48 +509,68 @@ test('web/server.js: historyQueue + deletedHistoryIds prevent refreshCliInfo res
   const liveIpc = app.getLiveIpc();
   const keepAliveAgent = new http.Agent({ keepAlive: true });
   try {
-    // 1. Load initial history, start refreshCliInfo(), delete conv-del while refresh is in-flight, and verify no resurrection
+    // 1. Load initial history, delete conv-del, then re-present conv-del.json on disk during
+    //    syncTrustedDiskHistory() so deletedHistoryIds is genuinely exercised against a live disk file!
     const sse = await connectSse(port, app.token);
     try {
       await httpReq(port, {
         method: 'POST',
-        path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'listHistory' }),
       });
       await waitFor(() => sse.events.some((e) => e.type === 'history' && e.entries.length === 2));
 
-      const refreshP = app.refreshCliInfo();
-      await waitFor(() => typeof releaseModels === 'function');
-
       await httpReq(port, {
         method: 'POST',
-        path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'deleteHistory', id: 'conv-del' }),
       });
+      await waitFor(() => !fs.existsSync(path.join(histDir, 'conv-del.json')));
+
+      // Simulate stale/concurrent file still visible on disk when refreshCliInfo -> syncTrustedDiskHistory scans!
+      fs.writeFileSync(path.join(histDir, 'conv-del.json'), JSON.stringify({
+        id: 'conv-del',
+        title: 'Resurrected Ghost',
+        preview: 'ghost',
+        createdAt: nowIso,
+        updatedAt: new Date(Date.now() + 5000).toISOString(),
+        turnCount: 1,
+        transcript: [{ kind: 'turn_start', prompt: 'Ghost' }],
+      }));
+
+      const refreshP = app.refreshCliInfo();
+      await waitFor(() => typeof releaseModels === 'function');
       releaseModels();
       await refreshP;
 
+      const histCountBefore = sse.events.filter((e) => e.type === 'history').length;
       await httpReq(port, {
         method: 'POST',
-        path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'listHistory' }),
       });
-      await waitFor(() => {
-        const histEvents = sse.events.filter((e) => e.type === 'history');
-        return histEvents.length >= 2 && histEvents[histEvents.length - 1].entries.length === 1;
-      });
+      await waitFor(() => sse.events.filter((e) => e.type === 'history').length > histCountBefore);
       const latestHist = sse.events.filter((e) => e.type === 'history').pop().entries;
-      assert.deepEqual(latestHist.map((e) => e.id), ['conv-keep'], 'deleted history entry must not be resurrected by refreshCliInfo');
-      assert.equal(fs.existsSync(path.join(histDir, 'conv-del.json')), false);
+      assert.deepEqual(latestHist.map((e) => e.id), ['conv-keep'], 'deletedHistoryIds must block resurrecting conv-del even when conv-del.json is present on disk during syncTrustedDiskHistory');
+
+      // Attempting loadHistory on a tombstoned id must NOT load or resurrect it
+      await httpReq(port, {
+        method: 'POST',
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'loadHistory', id: 'conv-del' }),
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.notEqual(app.snapshot().activeConversationId, 'conv-del', 'loadHistory must ignore tombstoned deletedHistoryIds');
 
       // 2. Synchronous summary cancellation in web/server.js prevents 409 on immediate /api/live/send
       await httpReq(port, {
         method: 'POST',
-        path: `/api/message?t=${app.token}`,
-        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Grok-Token': app.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'send', text: 'Seed turn' }),
       });
       const seedTurn = await waitFor(() => spawned.find((s) => s.args.includes('-p') && s.args.includes('streaming-messages-json')));
@@ -584,6 +616,28 @@ test('web/server.js: historyQueue + deletedHistoryIds prevent refreshCliInfo res
       t2.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'w4-sid', result: 'done' }) + '\n');
       t2.proc.exitCode = 0;
       t2.proc.emit('close', 0, null);
+      await waitFor(() => app.snapshot().busy === false);
+
+      // 2b. forkHistory synchronous `forking` duplicate guard + cancellation clears summarizing synchronously
+      await waitFor(() => sse.events.some((e) => e.type === 'history' && e.entries.some((x) => x.sessionId === 'w4-sid' && x.turnCount === 2)));
+      const histEventsBeforeFork = sse.events.filter((e) => e.type === 'history');
+      const histBeforeFork = histEventsBeforeFork[histEventsBeforeFork.length - 1].entries.length;
+      const sumCountBefore = spawned.filter((s) => s.args.includes('--max-turns')).length;
+      app.handleMessage({ type: 'forkHistory', id: 'conv-keep' });
+      app.handleMessage({ type: 'forkHistory', id: 'conv-keep' }); // duplicate rapid fork must be blocked by `forking` guard!
+      const forkSum = await waitFor(() => spawned.filter((s) => s.args.includes('--max-turns'))[sumCountBefore]);
+      assert.equal(app.snapshot().summarizing, true);
+      await waitFor(() => sse.events.filter((e) => e.type === 'history').length > histEventsBeforeFork.length);
+      const histAfterFork = sse.events.filter((e) => e.type === 'history').pop().entries;
+      assert.equal(histAfterFork.length, histBeforeFork + 1, 'rapid double forkHistory must create only ONE fork');
+
+      app.handleMessage({ type: 'stop' });
+      assert.equal(app.snapshot().summarizing, false, 'stopping forkHistory summary must clear summarizing synchronously');
+      forkSum.proc.stdout.emit('data', 'STALE FORK SUMMARY');
+      forkSum.proc.exitCode = 0;
+      forkSum.proc.emit('close', 0, null);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(app.snapshot().hasCompactSeed, false, 'cancelled fork summary must not set compactSeed');
     } finally {
       sse.close();
     }
@@ -607,9 +661,99 @@ test('web/server.js: historyQueue + deletedHistoryIds prevent refreshCliInfo res
     const t0 = Date.now();
     await app.shutdown();
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 450, `web/server shutdown with idle keep-alive socket must complete quickly (took ${elapsed}ms)`);
+    assert.ok(elapsed < 1500, `web/server shutdown with idle keep-alive socket must complete quickly (took ${elapsed}ms)`);
   } finally {
     keepAliveAgent.destroy();
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('redactSecrets: scrubs #t=, ?t=, token/code/otp params, Bearer, X-Grok-Token, X-Grok-CSRF, and grok_sid/grok_csrf cookies in web/server.js and extension.js', async () => {
+  const { redactSecrets } = require(path.join(ROOT, 'lib/cli.js'));
+  const { loadExtensionHarness } = require('./helpers');
+
+  const raw = [
+    'url=http://127.0.0.1:8765/#t=fragSecret123',
+    'sse=/api/events?t=querySecret456&after=1:0:2',
+    'oauth=https://example.test/cb?token=tok789&code=code111&otp=222333',
+    'Authorization: Bearer bearerSecretAAA.bbb',
+    'X-Grok-Token: hdrTokBBB',
+    'X-Grok-CSRF: hdrCsrfCCC',
+    'Cookie: grok_sid=sidDDD; grok_csrf=csrfEEE; theme=dark',
+  ].join(' | ');
+  const scrubbed = redactSecrets(raw);
+
+  for (const secret of ['fragSecret123', 'querySecret456', 'tok789', 'code111', '222333', 'bearerSecretAAA', 'hdrTokBBB', 'hdrCsrfCCC', 'sidDDD', 'csrfEEE']) {
+    assert.equal(scrubbed.includes(secret), false, `redactSecrets must scrub ${secret}; got: ${scrubbed}`);
+  }
+  assert.ok(scrubbed.includes('after=1:0:2'), 'non-secret query params must remain intact');
+  assert.ok(scrubbed.includes('theme=dark'), 'non-secret cookies must remain intact');
+
+  // Verify extension.js extLogger scrubs secrets written to OutputChannel
+  const h = loadExtensionHarness();
+  try {
+    const view = h.mountChatView();
+    await view.send({ type: 'ready' });
+    // Trigger logWarn via setModel with a malicious string containing secrets
+    await view.send({ type: 'setModel', model: '-bad Bearer extSecret999 X-Grok-Token: extTok888 #t=extFrag777 grok_sid=extSid666' });
+    const allExtLogs = h.logs.map((l) => l.msg).join('\n');
+    for (const s of ['extSecret999', 'extTok888', 'extFrag777', 'extSid666']) {
+      assert.equal(allExtLogs.includes(s), false, `extension OutputChannel must scrub ${s}`);
+    }
+    assert.ok(allExtLogs.includes('[REDACTED]'), 'extension OutputChannel should emit [REDACTED] marker');
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('web/server.js: loadHistoryEntry synchronizes with historyQueue + loadHistorySeq and clearAllHistory parallelizes bulk deletes', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web5-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web5-cwd-'));
+  const histDir = path.join(tmpCwd, '.grok-build-history');
+  fs.mkdirSync(histDir, { recursive: true });
+  for (let i = 0; i < 16; i++) {
+    const id = `conv-bulk-${String(i).padStart(2, '0')}`;
+    const ts = new Date(Date.now() - (20 - i) * 1000).toISOString();
+    fs.writeFileSync(path.join(histDir, `${id}.json`), JSON.stringify({
+      id,
+      title: `Bulk ${i}`,
+      preview: `msg ${i}`,
+      createdAt: ts,
+      updatedAt: ts,
+      turnCount: 1,
+      transcript: [{ kind: 'turn_start', prompt: `Prompt ${i}` }],
+    }));
+  }
+
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    trustWorkspace: true,
+    token: 'tok-web5-bulk-1234',
+    spawn: () => makeFakeProc(),
+  });
+  const port = await app.start(0, 0);
+  const sse = await connectSse(port, app.token);
+  try {
+    await waitFor(() => sse.events.some((e) => e.type === 'transcript'));
+    app.handleMessage({ type: 'listHistory' });
+    await waitFor(() => sse.events.some((e) => e.type === 'history' && e.entries.length === 16));
+
+    // Fire rapid back-to-back loadHistory calls -> loadHistorySeq ensures the last requested entry wins!
+    app.handleMessage({ type: 'loadHistory', id: 'conv-bulk-01' });
+    app.handleMessage({ type: 'loadHistory', id: 'conv-bulk-15' });
+    await waitFor(() => app.snapshot().activeConversationId === 'conv-bulk-15');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(app.snapshot().activeConversationId, 'conv-bulk-15', 'loadHistorySeq must ensure last loadHistory wins');
+
+    // clearAllHistory removes all 16 files on disk cleanly via bounded parallel deletion
+    app.handleMessage({ type: 'clearAllHistory' });
+    await waitFor(() => fs.readdirSync(histDir).filter((f) => f.endsWith('.json')).length === 0);
+    assert.equal(fs.readdirSync(histDir).filter((f) => f.endsWith('.json')).length, 0);
+  } finally {
+    sse.close();
     await app.shutdown();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });

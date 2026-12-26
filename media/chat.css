@@ -106,6 +106,12 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
   border: none; border-radius: 6px; padding: 6px 14px; cursor: pointer; font-weight: 600;
 }
 .welcome-signin-btn:hover { background: var(--vscode-button-hoverBackground); }
+.welcome-refresh-btn {
+  background: transparent; color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
+  border-radius: 6px; padding: 6px 12px; cursor: pointer; font-weight: 500;
+}
+.welcome-refresh-btn:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.15)); }
 .welcome-signin-hint { font-size: 11.5px; }
 .welcome .keys { margin-top: 16px; display: grid; gap: 6px; font-size: 12px; }
 .welcome kbd {
@@ -232,7 +238,7 @@ details.thinking .trace { margin-top: 6px; white-space: pre-wrap; font-style: it
 .muted { color: var(--vscode-descriptionForeground); }
 .inputrow { display: flex; gap: 8px; align-items: flex-end; }
 textarea {
-  flex: 1; min-width: 0; resize: none; min-height: 38px; max-height: 200px;
+  flex: 1; min-width: 0; resize: none; min-height: max(38px, var(--target-size)); max-height: 200px;
   background: var(--vscode-input-background);
   border: 1px solid var(--vscode-input-border, rgba(128,128,128,.35));
   border-radius: 8px; padding: 9px 11px; outline: none; line-height: 1.45;
@@ -478,12 +484,14 @@ dialog.pair-dialog input {
   .diffopen,
   .ctxtoggle,
   .welcome-signin-btn,
+  .welcome-refresh-btn,
   .errorcard button,
   .untrusted-banner button,
   button.icon {
     min-block-size: 44px;
     min-inline-size: 44px;
   }
+  .slash-item { min-block-size: 44px; align-items: center; padding: 8px 10px; }
   .copy, .diffopen, .ctxtoggle { padding: 6px 10px; }
   .history-row .history-actions button { padding: 8px 12px; }
   details.thinking summary, .toolresult summary { min-block-size: 44px; display: flex; align-items: center; }

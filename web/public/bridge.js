@@ -53,11 +53,15 @@
   let hadConnected = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
+  let lastReconnectAt = 0;
+  const RECONNECT_DEBOUNCE_MS = 500;
   let authReady = false;
   let bootPromise = null;
   let pendingNewChat = initialAction === 'new';
   let swRegistration = null;
   let pushEnabled = false;
+  let pushSubscribed = false;
+  let pushBusy = false;
   let pushPublicKey = '';
   let alertsBtnWired = false;
   const privateListeners = new Set();
@@ -348,6 +352,11 @@
 
   function reconnectNow() {
     if (!authReady) return;
+    const now = Date.now();
+    if (source && source.readyState !== 2 && (now - lastReconnectAt) < RECONNECT_DEBOUNCE_MS) {
+      return;
+    }
+    lastReconnectAt = now;
     closeSource();
     reconnectAttempt = 0;
     connect();
@@ -443,15 +452,49 @@
   }
 
   function updateAlertsButton(btn, subscribed) {
-    btn.title = subscribed ? 'Alerts enabled (click to disable)' : 'Enable Alerts';
-    btn.setAttribute('aria-label', subscribed ? 'Disable Alerts' : 'Enable Alerts');
-    btn.setAttribute('aria-pressed', subscribed ? 'true' : 'false');
-    btn.textContent = subscribed ? '🔔' : '🔕';
+    pushSubscribed = Boolean(subscribed);
+    btn.title = pushSubscribed ? 'Alerts enabled (click to disable)' : 'Enable Alerts';
+    btn.setAttribute('aria-label', pushSubscribed ? 'Disable Alerts' : 'Enable Alerts');
+    btn.setAttribute('aria-pressed', pushSubscribed ? 'true' : 'false');
+    btn.textContent = pushSubscribed ? '🔔' : '🔕';
   }
 
   async function togglePushSubscription(btn) {
-    if (!pushEnabled || !swRegistration) return;
+    if (!pushEnabled || !swRegistration || pushBusy) return;
+    pushBusy = true;
+    if (btn) btn.disabled = true;
     try {
+      if (!pushSubscribed) {
+        // Call Notification.requestPermission() synchronously inside the click gesture
+        // BEFORE awaiting pushManager APIs (required by iOS Safari / WebKit).
+        const permPromise = Notification.permission === 'granted'
+          ? Promise.resolve('granted')
+          : Notification.requestPermission();
+        const perm = await permPromise;
+        if (perm !== 'granted') {
+          dispatchNotice('Notification permission was not granted.');
+          return;
+        }
+        const existing = await swRegistration.pushManager.getSubscription();
+        const sub = existing || await swRegistration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(pushPublicKey),
+        });
+        const res = await fetch('/api/push/subscribe', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(sub.toJSON ? sub.toJSON() : sub),
+        });
+        if (!res.ok) {
+          const detail = await parseErrorDetail(res, `Failed to enable alerts (HTTP ${res.status}).`);
+          dispatchNotice(detail);
+          return;
+        }
+        updateAlertsButton(btn, true);
+        dispatchNotice('Push alerts enabled for completed turns.');
+        return;
+      }
       const existing = await swRegistration.pushManager.getSubscription();
       if (existing) {
         const endpoint = existing.endpoint;
@@ -462,39 +505,27 @@
           headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ endpoint }),
         });
-        updateAlertsButton(btn, false);
-        dispatchNotice('Push alerts disabled.');
-        return;
       }
-      const perm = await Notification.requestPermission();
-      if (perm !== 'granted') {
-        dispatchNotice('Notification permission was not granted.');
-        return;
-      }
-      const sub = await swRegistration.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(pushPublicKey),
-      });
-      const res = await fetch('/api/push/subscribe', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(sub.toJSON ? sub.toJSON() : sub),
-      });
-      if (!res.ok) {
-        const detail = await parseErrorDetail(res, `Failed to enable alerts (HTTP ${res.status}).`);
-        dispatchNotice(detail);
-        return;
-      }
-      updateAlertsButton(btn, true);
-      dispatchNotice('Push alerts enabled for completed turns.');
+      updateAlertsButton(btn, false);
+      dispatchNotice('Push alerts disabled.');
     } catch (err) {
       dispatchNotice(`Could not update push alerts: ${(err && err.message) || String(err)}`);
+    } finally {
+      pushBusy = false;
+      if (btn) btn.disabled = false;
     }
   }
 
   function wirePairDialog() {
     if (typeof document === 'undefined' || !document) return;
+    const dlg = document.getElementById('pairDialog');
+    if (dlg && typeof dlg.addEventListener === 'function') {
+      dlg.addEventListener('cancel', (e) => {
+        if (!authReady && e && typeof e.preventDefault === 'function') {
+          e.preventDefault();
+        }
+      });
+    }
     const submitBtn = document.getElementById('pairSubmit');
     const tokenInput = document.getElementById('pairTokenInput');
     if (!submitBtn || !tokenInput) return;

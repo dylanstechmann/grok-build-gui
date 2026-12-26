@@ -17,6 +17,7 @@ const {
   TIMESTAMP_MODES,
   resolveBinary,
   buildChildEnv,
+  redactSecrets,
   isSafeCliValue,
   isSafeSessionId,
   parseExtraArgs,
@@ -49,10 +50,15 @@ const {
   titleFromTranscript,
   writeHistoryFile,
   deleteHistoryFile,
+  deleteHistoryFiles,
   readHistoryFileById,
   scanHistoryMetadata,
 } = require('../lib/history');
-const { createLiveIpcServer } = require('../lib/live-ipc');
+const {
+  createLiveIpcServer,
+  tokensMatch,
+  closeHttpServerGracefully,
+} = require('../lib/live-ipc');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -72,6 +78,12 @@ const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
 const AUTH_RATE_LIMIT_MAX = 10;
 const AUTH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const MAX_SESSIONS = 64;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const ALLOWED_PUSH_SUFFIXES = [
+  '.push.apple.com',
+  '.push.services.mozilla.com',
+  '.notify.windows.com',
+];
 
 function isPlainObject(v) {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
@@ -117,18 +129,40 @@ function safeJoin(base, urlPath) {
   return target === root || target.startsWith(root + path.sep) ? target : null;
 }
 
-function tokensMatch(provided, expected) {
-  if (typeof provided !== 'string' || typeof expected !== 'string' || !provided || !expected) {
-    return false;
-  }
-  const a = crypto.createHash('sha256').update(provided).digest();
-  const b = crypto.createHash('sha256').update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
 function isLoopbackBind(ip) {
   const s = String(ip || '').trim().toLowerCase();
-  return s === '127.0.0.1' || s === '::1' || s === 'localhost';
+  return s === '127.0.0.1' || s === '::1' || s === '[::1]' || s === 'localhost';
+}
+
+function isLoopbackRemoteAddress(remote) {
+  const r = String(remote || '').trim().toLowerCase();
+  return r === '127.0.0.1' || r === '::1' || r === '::ffff:127.0.0.1';
+}
+
+function isAllowedPushHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  if (!host || host.includes(':') || /^[\d.]+$/.test(host)) return false;
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) return false;
+  if (host === 'fcm.googleapis.com') return true;
+  return ALLOWED_PUSH_SUFFIXES.some((suffix) => host.endsWith(suffix) && host.length > suffix.length);
+}
+
+function isValidPushSubscription(sub) {
+  if (!isPlainObject(sub)) return false;
+  if (typeof sub.endpoint !== 'string' || sub.endpoint.length > 2048) return false;
+  try {
+    const u = new URL(sub.endpoint);
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== '443') return false;
+    if (!isAllowedPushHost(u.hostname)) return false;
+  } catch (_) {
+    return false;
+  }
+  if (!isPlainObject(sub.keys)) return false;
+  if (typeof sub.keys.p256dh !== 'string' || !sub.keys.p256dh || sub.keys.p256dh.length > 512) return false;
+  if (typeof sub.keys.auth !== 'string' || !sub.keys.auth || sub.keys.auth.length > 256) return false;
+  return true;
 }
 
 function normalizeAllowedHosts(raw) {
@@ -198,8 +232,13 @@ function isAllowedOrigin(originHeader, hostHeader, allowedHosts, publicOrigins) 
   try {
     const u = new URL(originHeader);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-    if (publicOrigins && publicOrigins.size > 0 && publicOrigins.has(u.origin.toLowerCase())) {
-      return true;
+    if (publicOrigins && publicOrigins.size > 0) {
+      const origLower = u.origin.toLowerCase();
+      if (publicOrigins.has(origLower)) return true;
+      const hasHttpsForHost = Array.from(publicOrigins).some((o) => o === `https://${u.host.toLowerCase()}`);
+      if (hasHttpsForHost && u.protocol !== 'https:') return false;
+      const allHttps = Array.from(publicOrigins).every((o) => o.startsWith('https://'));
+      if (allHttps && !isLoopbackBind(u.hostname) && u.protocol !== 'https:') return false;
     }
     return u.host.toLowerCase() === hostHeader.trim().toLowerCase();
   } catch (_) {
@@ -225,10 +264,6 @@ function parseCookies(cookieHeader) {
 function defaultStatePathForCwd(homeDir, cwd) {
   const hash = crypto.createHash('sha256').update(path.resolve(cwd)).digest('hex').slice(0, 16);
   return path.join(homeDir, '.grok', 'web-state', `${hash}.json`);
-}
-
-function redactSecrets(text) {
-  return String(text || '').replace(/([?&#]t=)[^&\s#]+/gi, '$1[REDACTED]');
 }
 
 function createDefaultLogger() {
@@ -280,13 +315,13 @@ function formatUsage() {
     '  --cwd <path>               Working directory for grok turns (default: current directory)',
     '  --port <number>            Port to listen on (default: 8765)',
     '  --bind <ip>                Bind address (default: 127.0.0.1; non-loopback requires --allowed-hosts or --public-origin)',
-    '  --token <secret>           Access token (>= 16 chars; default: random 32-hex)',
-    '  --token-file <path>        Read access token (>= 16 chars) from file',
+    '  --token <secret>           Access token (>= 16 chars; default: random 32-hex; omitted from stdout & ~/.grok/gui-web-url)',
+    '  --token-file <path>        Read access token (>= 16 chars) from file (omitted from stdout & ~/.grok/gui-web-url)',
     '  --mode <mode>              Permission mode: ' + PERMISSION_MODES.join(', '),
     '  --allowed-hosts <csv>      Additional allowed Host headers (e.g. myhost.tailnet.ts.net)',
     '  --public-origin <csv>      Additional allowed Origin headers (e.g. https://myhost.tailnet.ts.net)',
     '  --allow-simple-browser     Allow VS Code Simple Browser framing (CSP frame-ancestors)',
-    '  --trust-workspace          Enable workspace .grok/skills/ and .grok-build-history/ integration',
+    '  --trust-workspace          Enable workspace .grok/skills/, .grok-build-history/, and loopback Live IPC (~/.grok/gui-live/*.json)',
     '  --trust-proxy              Trust X-Forwarded-Proto/X-Forwarded-For from loopback reverse proxy',
     '  --compact-model <id>       Model used for /compact and fork summaries',
     '  --max-history <n>          Maximum saved conversations (10-1000, default: 200)',
@@ -294,6 +329,11 @@ function formatUsage() {
     '  --extra-arg <arg>          Append a single extra CLI arg to turns (repeatable)',
     '  --extra-args <string>      Quote-aware extra CLI args appended to turns',
     '  --notify-webhook <url>     POST webhook notification (e.g. ntfy/Pushover) on turn end/error',
+    '',
+    'Notes:',
+    '  - Query-string ?t= auth is accepted only on GET /api/events; other /api/* routes use cookies+CSRF or X-Grok-Token/Bearer.',
+    '  - Sessions expire after 24h and can be revoked via CSRF-protected POST /api/auth/logout.',
+    '  - Passing --trust-workspace also starts the loopback Live IPC server (~/.grok/gui-live/<hash>-<pid>.json).',
   ].join('\n');
 }
 
@@ -473,7 +513,18 @@ function createWebServer(options) {
   const allowSimpleBrowser = Boolean(opts.allowSimpleBrowser);
   const trustWorkspace = Boolean(opts.trustWorkspace);
   const trustProxy = Boolean(opts.trustProxy);
-  const log = opts.logger || createDefaultLogger();
+  const rawLog = opts.logger || createDefaultLogger();
+  const log = {
+    info: (m) => { if (rawLog && typeof rawLog.info === 'function') rawLog.info(redactSecrets(m)); },
+    warn: (m) => { if (rawLog && typeof rawLog.warn === 'function') rawLog.warn(redactSecrets(m)); },
+    error: (m) => { if (rawLog && typeof rawLog.error === 'function') rawLog.error(redactSecrets(m)); },
+  };
+  const sessionTtlMs = (typeof opts.sessionTtlMs === 'number' && opts.sessionTtlMs > 0)
+    ? opts.sessionTtlMs
+    : SESSION_TTL_MS;
+  const maxSessions = (typeof opts.maxSessions === 'number' && opts.maxSessions > 0)
+    ? Math.floor(opts.maxSessions)
+    : MAX_SESSIONS;
 
   const publicOrigins = normalizePublicOrigins(opts.publicOrigins || opts.publicOrigin || []);
   const allowedHosts = normalizeAllowedHosts(opts.allowedHosts || []);
@@ -555,32 +606,34 @@ function createWebServer(options) {
   let auth = 'unknown';
   let running = false;
   let summarizing = false;
+  let forking = false;
   let activeTurn = null;
   let activeSummaryHandle = null;
   let activeSummaryToken = 0;
   let activeTurnId = 0;
   let conversationEpoch = 0;
+  let loadHistorySeq = 0;
   let historyQueue = Promise.resolve();
   const deletedHistoryIds = new Set();
-  let historyMutationGen = 0;
   let eventSeq = 0;
   const eventBuffer = [];
   let sessionStats = null;
   let lastContextWindow = null;
   let compactSeed = null;
   let boundPort = opts.port || 0;
-  const clients = new Set();
+  const clients = new Map(); // res -> { sid }
   const activeHelperProcs = new Set();
   const sessions = new Map(); // sid -> { sid, csrf, createdAt }
   const authRateHits = new Map(); // ip -> number[] timestamps
 
-  const liveIpc = trustWorkspace
+  let liveIpc = trustWorkspace
     ? createLiveIpcServer({
         mode: 'web',
         homeDir: HOME,
         cwd: CWD,
         trusted: true,
         logger: log,
+        getEpoch: () => conversationEpoch,
         getState: () => ({
           mode: 'web',
           cwd: CWD,
@@ -632,20 +685,6 @@ function createWebServer(options) {
         }
       }
     } catch (_) { pushSubscriptions = []; }
-  }
-
-  function isValidPushSubscription(sub) {
-    if (!isPlainObject(sub)) return false;
-    if (typeof sub.endpoint !== 'string' || sub.endpoint.length > 2048) return false;
-    try {
-      const u = new URL(sub.endpoint);
-      if (u.protocol !== 'https:' || !u.hostname) return false;
-    } catch (_) {
-      return false;
-    }
-    if (!isPlainObject(sub.keys)) return false;
-    if (typeof sub.keys.p256dh !== 'string' || !sub.keys.p256dh || typeof sub.keys.auth !== 'string' || !sub.keys.auth) return false;
-    return true;
   }
 
   async function savePushSubscriptions() {
@@ -954,6 +993,27 @@ function createWebServer(options) {
   }
 
   // ---- SSE Broadcast & Immutable Delta Ring Buffer ----
+  function closeSseClientsForSid(sid, reason) {
+    if (!sid) return;
+    for (const [res, meta] of Array.from(clients.entries())) {
+      if (meta && meta.sid === sid) {
+        clients.delete(res);
+        log.info(`Closed SSE stream (${reason || 'session ended'}).`);
+        try { res.end(); } catch (_) { /* ignore */ }
+      }
+    }
+  }
+
+  function pruneExpiredSessions() {
+    const now = Date.now();
+    for (const [sid, sess] of Array.from(sessions.entries())) {
+      if (!sess || (now - sess.createdAt) > sessionTtlMs) {
+        sessions.delete(sid);
+        closeSseClientsForSid(sid, 'session expired');
+      }
+    }
+  }
+
   function writeSseFrame(res, frame) {
     if (res.writableEnded || res.destroyed) {
       clients.delete(res);
@@ -977,7 +1037,7 @@ function createWebServer(options) {
       liveIpc.publish(message);
     }
     const frame = `data: ${JSON.stringify(message)}\n\n`;
-    for (const res of Array.from(clients)) {
+    for (const res of Array.from(clients.keys())) {
       writeSseFrame(res, frame);
     }
   }
@@ -992,7 +1052,7 @@ function createWebServer(options) {
     if (eventBuffer.length > MAX_EVENT_BUFFER) eventBuffer.shift();
     const idStr = `${serverBootId}:${conversationEpoch}:${seq}`;
     const frame = `id: ${idStr}\ndata: ${JSON.stringify(message)}\n\n`;
-    for (const res of Array.from(clients)) {
+    for (const res of Array.from(clients.keys())) {
       writeSseFrame(res, frame);
     }
   }
@@ -1043,9 +1103,7 @@ function createWebServer(options) {
     if (!trustWorkspace) return;
     return enqueueHistoryOp(async () => {
       try {
-        const startGen = historyMutationGen;
         const files = await scanHistoryMetadata({ cwd: CWD, trusted: true, concurrency: 8, logger: log });
-        const mutatedDuringScan = historyMutationGen !== startGen;
         const byId = new Map(conversations.map((c, i) => [c.id, i]));
         let changed = false;
         for (const f of files) {
@@ -1055,7 +1113,7 @@ function createWebServer(options) {
             conversations.push(historyMetadata(f));
             byId.set(f.id, conversations.length - 1);
             changed = true;
-          } else if (!mutatedDuringScan) {
+          } else {
             const cur = conversations[idx];
             if ((Date.parse(f.updatedAt) || 0) > (Date.parse(cur.updatedAt) || 0)) {
               conversations[idx] = historyMetadata(f);
@@ -1075,6 +1133,7 @@ function createWebServer(options) {
     const limit = config.maxHistory;
     if (conversations.length <= limit) return;
     conversations.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    const removedIds = [];
     while (conversations.length > limit) {
       let dropIdx = -1;
       for (let i = conversations.length - 1; i >= 0; i--) {
@@ -1089,12 +1148,12 @@ function createWebServer(options) {
       const [removed] = conversations.splice(dropIdx, 1);
       if (removed) {
         deletedHistoryIds.add(removed.id);
-        historyMutationGen++;
         transcriptCache.delete(removed.id);
-        if (trustWorkspace) {
-          await deleteHistoryFile({ id: removed.id, cwd: CWD, trusted: true, logger: log });
-        }
+        removedIds.push(removed.id);
       }
+    }
+    if (trustWorkspace && removedIds.length > 0) {
+      await deleteHistoryFiles({ ids: removedIds, cwd: CWD, trusted: true, concurrency: 8, logger: log });
     }
   }
 
@@ -1125,7 +1184,6 @@ function createWebServer(options) {
         transcript: snap,
       };
       deletedHistoryIds.delete(entry.id);
-      historyMutationGen++;
       const sameEpoch = expectedEpoch === undefined || conversationEpoch === expectedEpoch;
       if (sameEpoch) {
         activeConversationId = entry.id;
@@ -1144,13 +1202,14 @@ function createWebServer(options) {
 
   async function resolveHistoryEntry(id) {
     const sid = String(id || '');
-    if (!SAFE_ID_RE.test(sid)) return null;
+    if (!SAFE_ID_RE.test(sid) || deletedHistoryIds.has(sid)) return null;
     const meta = conversations.find((c) => c.id === sid) || null;
     const cached = transcriptCache.get(sid);
     if (meta && cached) return { ...meta, transcript: cached.map((e) => ({ ...e })) };
     if (trustWorkspace) {
       const fromDisk = await readHistoryFileById({ id: sid, cwd: CWD, trusted: true, logger: log });
       if (fromDisk) {
+        if (deletedHistoryIds.has(sid)) return null;
         if (fromDisk.transcript) transcriptCache.set(sid, fromDisk.transcript);
         return meta ? { ...fromDisk, pinned: meta.pinned === true } : fromDisk;
       }
@@ -1160,30 +1219,35 @@ function createWebServer(options) {
   }
 
   async function loadHistoryEntry(id, optsLoad) {
-    const entry = await resolveHistoryEntry(id);
-    if (!entry || deletedHistoryIds.has(entry.id)) return;
-    conversationEpoch++;
-    cancelActiveSummary();
-    stopChild(true);
-    session.transcript = sanitizeTranscriptEvents(entry.transcript || []);
-    session.sessionId = entry.sessionId || null;
-    activeConversationId = entry.id;
-    compactSeed = null;
-    lastContextWindow = null;
-    if (optsLoad && optsLoad.resetContextBar) {
-      sessionStats = null;
-    } else {
-      const computed = computeSessionStats(session.transcript, session.sessionId);
-      sessionStats = computed.turnCount > 0 ? computed : null;
-      lastContextWindow = computed.detectedContextWindow || null;
-    }
-    saveState();
-    const curId = `${serverBootId}:${conversationEpoch}:${eventSeq}`;
-    const stateObj = snapshot();
-    if (liveIpc) liveIpc.publish({ type: 'state', state: stateObj });
-    const stateFrame = `id: ${curId}\ndata: ${JSON.stringify({ type: 'state', state: stateObj })}\n\n`;
-    for (const res of Array.from(clients)) writeSseFrame(res, stateFrame);
-    broadcastRaw({ type: 'transcript', entries: session.transcript });
+    const seq = ++loadHistorySeq;
+    const startEpoch = conversationEpoch;
+    return enqueueHistoryOp(async () => {
+      if (seq !== loadHistorySeq || conversationEpoch !== startEpoch) return;
+      const entry = await resolveHistoryEntry(id);
+      if (!entry || deletedHistoryIds.has(entry.id) || seq !== loadHistorySeq || conversationEpoch !== startEpoch) return;
+      conversationEpoch++;
+      cancelActiveSummary();
+      stopChild(true);
+      session.transcript = sanitizeTranscriptEvents(entry.transcript || []);
+      session.sessionId = entry.sessionId || null;
+      activeConversationId = entry.id;
+      compactSeed = null;
+      lastContextWindow = null;
+      if (optsLoad && optsLoad.resetContextBar) {
+        sessionStats = null;
+      } else {
+        const computed = computeSessionStats(session.transcript, session.sessionId);
+        sessionStats = computed.turnCount > 0 ? computed : null;
+        lastContextWindow = computed.detectedContextWindow || null;
+      }
+      saveState();
+      const curId = `${serverBootId}:${conversationEpoch}:${eventSeq}`;
+      const stateObj = snapshot();
+      if (liveIpc) liveIpc.publish({ type: 'state', state: stateObj });
+      const stateFrame = `id: ${curId}\ndata: ${JSON.stringify({ type: 'state', state: stateObj })}\n\n`;
+      for (const res of Array.from(clients.keys())) writeSseFrame(res, stateFrame);
+      broadcastRaw({ type: 'transcript', entries: session.transcript });
+    });
   }
 
   async function deleteHistoryEntry(id) {
@@ -1191,7 +1255,6 @@ function createWebServer(options) {
     if (!SAFE_ID_RE.test(sid)) return;
     return enqueueHistoryOp(async () => {
       deletedHistoryIds.add(sid);
-      historyMutationGen++;
       transcriptCache.delete(sid);
       conversations = conversations.filter((c) => c.id !== sid);
       if (activeConversationId === sid) activeConversationId = null;
@@ -1205,10 +1268,11 @@ function createWebServer(options) {
 
   async function clearAllHistory() {
     return enqueueHistoryOp(async () => {
+      const idsToDelete = new Set();
       for (const c of conversations) {
-        deletedHistoryIds.add(c.id);
-        if (trustWorkspace) {
-          await deleteHistoryFile({ id: c.id, cwd: CWD, trusted: true, logger: log });
+        if (c && c.id) {
+          deletedHistoryIds.add(c.id);
+          idsToDelete.add(c.id);
         }
       }
       if (trustWorkspace) {
@@ -1217,12 +1281,14 @@ function createWebServer(options) {
           for (const f of onDisk) {
             if (f && f.id) {
               deletedHistoryIds.add(f.id);
-              await deleteHistoryFile({ id: f.id, cwd: CWD, trusted: true, logger: log });
+              idsToDelete.add(f.id);
             }
           }
         } catch (_) { /* best-effort */ }
+        if (idsToDelete.size > 0) {
+          await deleteHistoryFiles({ ids: Array.from(idsToDelete), cwd: CWD, trusted: true, concurrency: 8, logger: log });
+        }
       }
-      historyMutationGen++;
       conversations = [];
       transcriptCache.clear();
       activeConversationId = null;
@@ -1238,7 +1304,6 @@ function createWebServer(options) {
       const meta = conversations.find((c) => c.id === sid);
       if (!meta) return;
       meta.pinned = !meta.pinned;
-      historyMutationGen++;
       if (trustWorkspace) {
         const full = await resolveHistoryEntry(sid);
         if (full) {
@@ -1348,68 +1413,73 @@ function createWebServer(options) {
   }
 
   async function forkHistory(id) {
-    if (summarizing) {
-      notice('A summary is already in progress. Stop or wait before forking.');
+    if (summarizing || forking) {
+      notice('A fork or summary is already in progress. Stop or wait before forking.');
       return;
     }
+    forking = true;
     let forked = null;
     let snap = null;
-    await enqueueHistoryOp(async () => {
-      const entry = await resolveHistoryEntry(id);
-      if (!entry || deletedHistoryIds.has(entry.id)) return;
-      const now = new Date().toISOString();
-      const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
-      snap = sanitizeTranscriptEvents(entry.transcript || []);
-      forked = {
-        id: crypto.randomUUID(),
-        title: `${baseTitle} (fork)`,
-        preview: entry.preview || summarizeTranscriptForPreview(snap),
-        createdAt: now,
-        updatedAt: now,
-        sessionId: null,
-        pinned: false,
-        turnCount: snap.filter((e) => e.kind === 'turn_start').length,
-        transcript: snap,
-      };
-      deletedHistoryIds.delete(forked.id);
-      historyMutationGen++;
-      activeConversationId = forked.id;
-      transcriptCache.set(forked.id, snap);
-      conversations.unshift(historyMetadata(forked));
-      await trimHistory();
-      if (trustWorkspace) {
-        await writeHistoryFile({ entry: forked, cwd: CWD, trusted: true, logger: log });
-      }
-      saveState();
-    });
-    if (!forked) return;
-    await loadHistoryEntry(forked.id, { resetContextBar: true });
-    broadcastRaw({ type: 'history', entries: sortedConversations() });
-
-    const forkId = forked.id;
-    const startEpoch = conversationEpoch;
-    const startTurnId = activeTurnId;
-    const summaryToken = ++activeSummaryToken;
-    notice('Fork created — summarizing the source conversation with grok to seed the new session…');
-    summarizing = true;
-    broadcastRaw({ type: 'state', state: snapshot() });
-    let summary = null;
     try {
-      summary = await generateSummary(buildTranscriptDigest(snap), summaryToken);
+      await enqueueHistoryOp(async () => {
+        const entry = await resolveHistoryEntry(id);
+        if (!entry || deletedHistoryIds.has(entry.id)) return;
+        const now = new Date().toISOString();
+        const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
+        snap = sanitizeTranscriptEvents(entry.transcript || []);
+        forked = {
+          id: crypto.randomUUID(),
+          title: `${baseTitle} (fork)`,
+          preview: entry.preview || summarizeTranscriptForPreview(snap),
+          createdAt: now,
+          updatedAt: now,
+          sessionId: null,
+          pinned: false,
+          turnCount: snap.filter((e) => e.kind === 'turn_start').length,
+          transcript: snap,
+        };
+        deletedHistoryIds.delete(forked.id);
+        activeConversationId = forked.id;
+        transcriptCache.set(forked.id, snap);
+        conversations.unshift(historyMetadata(forked));
+        await trimHistory();
+        if (trustWorkspace) {
+          await writeHistoryFile({ entry: forked, cwd: CWD, trusted: true, logger: log });
+        }
+        saveState();
+      });
+      if (!forked) return;
+      await loadHistoryEntry(forked.id, { resetContextBar: true });
+      broadcastRaw({ type: 'history', entries: sortedConversations() });
+
+      const forkId = forked.id;
+      const startEpoch = conversationEpoch;
+      const startTurnId = activeTurnId;
+      const summaryToken = ++activeSummaryToken;
+      notice('Fork created — summarizing the source conversation with grok to seed the new session…');
+      summarizing = true;
+      forking = false;
+      broadcastRaw({ type: 'state', state: snapshot() });
+      let summary = null;
+      try {
+        summary = await generateSummary(buildTranscriptDigest(snap), summaryToken);
+      } finally {
+        if (activeSummaryToken === summaryToken) summarizing = false;
+      }
+      if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
+        if (activeSummaryToken === summaryToken) broadcastRaw({ type: 'state', state: snapshot() });
+        return;
+      }
+      if (summary) {
+        compactSeed = summary;
+        broadcastRaw({ type: 'state', state: snapshot() });
+        notice(`Fork ready. The next message starts a fresh session seeded with the summary (${summary.length} chars).`);
+      } else {
+        broadcastRaw({ type: 'state', state: snapshot() });
+        notice('Fork ready, but the summary call failed — the next message starts a fresh session without prior context.');
+      }
     } finally {
-      if (activeSummaryToken === summaryToken) summarizing = false;
-    }
-    if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
-      if (activeSummaryToken === summaryToken) broadcastRaw({ type: 'state', state: snapshot() });
-      return;
-    }
-    if (summary) {
-      compactSeed = summary;
-      broadcastRaw({ type: 'state', state: snapshot() });
-      notice(`Fork ready. The next message starts a fresh session seeded with the summary (${summary.length} chars).`);
-    } else {
-      broadcastRaw({ type: 'state', state: snapshot() });
-      notice('Fork ready, but the summary call failed — the next message starts a fresh session without prior context.');
+      forking = false;
     }
   }
 
@@ -1891,6 +1961,7 @@ function createWebServer(options) {
         break;
       case 'newChat':
         conversationEpoch++;
+        loadHistorySeq++;
         cancelActiveSummary();
         stopChild(true);
         session.sessionId = null;
@@ -1973,7 +2044,10 @@ function createWebServer(options) {
         break;
       }
       case 'signIn':
-        notice('Run `grok login --device-auth` in a terminal, then continue here.');
+        notice('Run `grok login --device-auth` in a terminal, then click Refresh status or continue here.');
+        break;
+      case 'refreshAuth':
+        refreshCliInfo().catch((err) => log.warn(`refreshAuth failed: ${(err && err.message) || String(err)}`));
         break;
       case 'openSettings':
       case 'openSettingsPanel':
@@ -1989,7 +2063,7 @@ function createWebServer(options) {
   // ---- HTTP Helpers: Auth, Rate Limit, JSON Body, Static Files ----
   function getClientIp(req) {
     const remote = (req.socket && req.socket.remoteAddress) || 'unknown';
-    if (trustProxy && (remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1')) {
+    if (trustProxy && isLoopbackRemoteAddress(remote)) {
       const fwd = req.headers['x-forwarded-for'];
       if (typeof fwd === 'string' && fwd.trim()) {
         // Use the rightmost entry appended by the single trusted loopback reverse proxy
@@ -2003,14 +2077,31 @@ function createWebServer(options) {
 
   function isRequestHttps(req) {
     if (req.socket && req.socket.encrypted) return true;
-    if (trustProxy) {
-      const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-      if (proto === 'https') return true;
+    const remote = (req.socket && req.socket.remoteAddress) || '';
+    if (trustProxy && isLoopbackRemoteAddress(remote)) {
+      const parts = String(req.headers['x-forwarded-proto'] || '')
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      if (parts.length && parts[parts.length - 1] === 'https') return true;
     }
     return false;
   }
 
-  function checkAuthRateLimit(ip) {
+  function isAuthRateLimited(ip) {
+    const now = Date.now();
+    const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
+    const list = (authRateHits.get(ip) || []).filter((ts) => ts > cutoff);
+    if (list.length === 0) authRateHits.delete(ip);
+    else authRateHits.set(ip, list);
+    if (list.length >= AUTH_RATE_LIMIT_MAX) {
+      const retryAfterSec = Math.max(1, Math.ceil((list[0] + AUTH_RATE_LIMIT_WINDOW_MS - now) / 1000));
+      return { allowed: false, retryAfterSec };
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  function recordAuthFailure(ip) {
     const now = Date.now();
     const cutoff = now - AUTH_RATE_LIMIT_WINDOW_MS;
     if (authRateHits.size >= 1000) {
@@ -2025,19 +2116,15 @@ function createWebServer(options) {
       }
     }
     const list = (authRateHits.get(ip) || []).filter((ts) => ts > cutoff);
-    if (list.length >= AUTH_RATE_LIMIT_MAX) {
-      authRateHits.set(ip, list);
-      const retryAfterSec = Math.max(1, Math.ceil((list[0] + AUTH_RATE_LIMIT_WINDOW_MS - now) / 1000));
-      return { allowed: false, retryAfterSec };
-    }
     list.push(now);
     authRateHits.set(ip, list);
-    return { allowed: true, retryAfterSec: 0 };
   }
 
-  function extractExplicitToken(req, url) {
-    const queryToken = url.searchParams.get('t') || '';
-    if (queryToken) return queryToken;
+  function extractExplicitToken(req, url, allowQueryToken) {
+    if (allowQueryToken) {
+      const queryToken = url.searchParams.get('t') || '';
+      if (queryToken) return queryToken;
+    }
     const hdr = req.headers['x-grok-token'];
     if (typeof hdr === 'string' && hdr) return hdr;
     const authHdr = req.headers.authorization;
@@ -2047,8 +2134,8 @@ function createWebServer(options) {
     return '';
   }
 
-  function authenticateRequest(req, url) {
-    const explicit = extractExplicitToken(req, url);
+  function authenticateRequest(req, url, allowQueryToken) {
+    const explicit = extractExplicitToken(req, url, Boolean(allowQueryToken));
     if (explicit && tokensMatch(explicit, TOKEN)) {
       return { ok: true, mode: 'token', session: null };
     }
@@ -2056,6 +2143,11 @@ function createWebServer(options) {
     if (cookies.grok_sid) {
       const sess = sessions.get(cookies.grok_sid);
       if (sess && tokensMatch(cookies.grok_sid, sess.sid)) {
+        if ((Date.now() - sess.createdAt) > sessionTtlMs) {
+          sessions.delete(sess.sid);
+          closeSseClientsForSid(sess.sid, 'session expired');
+          return { ok: false, mode: null, session: null, expired: true };
+        }
         return { ok: true, mode: 'cookie', session: sess };
       }
     }
@@ -2195,6 +2287,18 @@ function createWebServer(options) {
       return;
     }
 
+    // Enforce failed-attempt rate limit across ALL authenticated /api/* endpoints.
+    const ip = p.startsWith('/api/') ? getClientIp(req) : '';
+    if (p.startsWith('/api/')) {
+      const rl = isAuthRateLimited(ip);
+      if (!rl.allowed) {
+        sendJson(res, 429, { ok: false, error: 'Too many authentication attempts. Try again later.' }, {
+          'Retry-After': String(rl.retryAfterSec),
+        });
+        return;
+      }
+    }
+
     // 2. Authentication endpoints
     if (p === '/api/auth') {
       if (req.method !== 'POST') {
@@ -2205,40 +2309,70 @@ function createWebServer(options) {
         sendJson(res, 403, { ok: false, error: 'forbidden origin' });
         return;
       }
-      const ip = getClientIp(req);
-      const rl = checkAuthRateLimit(ip);
-      if (!rl.allowed) {
-        sendJson(res, 429, { ok: false, error: 'Too many authentication attempts. Try again later.' }, {
-          'Retry-After': String(rl.retryAfterSec),
-        });
-        return;
-      }
       if (!hasJsonContentType(req)) {
         sendJson(res, 415, { ok: false, error: 'Content-Type must be application/json' });
         return;
       }
       readJsonBody(req, res, 16 * 1024, (body) => {
         const candidate = (isPlainObject(body) && typeof body.token === 'string' && body.token)
-          || extractExplicitToken(req, url);
+          || extractExplicitToken(req, url, false);
         if (!tokensMatch(candidate, TOKEN)) {
+          recordAuthFailure(ip);
           sendJson(res, 401, { ok: false, error: 'Invalid access token' });
           return;
         }
+        pruneExpiredSessions();
         const sid = crypto.randomBytes(24).toString('hex');
         const csrf = crypto.randomBytes(24).toString('hex');
         sessions.set(sid, { sid, csrf, createdAt: Date.now() });
-        while (sessions.size > MAX_SESSIONS) {
+        while (sessions.size > maxSessions) {
           const oldest = sessions.keys().next().value;
           sessions.delete(oldest);
+          closeSseClientsForSid(oldest, 'session evicted');
         }
         const secureAttr = isRequestHttps(req) ? '; Secure' : '';
+        const maxAgeSec = Math.max(1, Math.floor(sessionTtlMs / 1000));
         sendJson(res, 200, { ok: true, csrfToken: csrf }, {
           'Cache-Control': 'no-store',
           'Set-Cookie': [
-            `grok_sid=${sid}; HttpOnly; SameSite=Strict; Path=/${secureAttr}`,
-            `grok_csrf=${csrf}; SameSite=Strict; Path=/${secureAttr}`,
+            `grok_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`,
+            `grok_csrf=${csrf}; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}${secureAttr}`,
           ],
         });
+      });
+      return;
+    }
+
+    if (p === '/api/auth/logout') {
+      if (req.method !== 'POST') {
+        sendText(res, 405, 'method not allowed');
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden origin' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' }, { 'Cache-Control': 'no-store' });
+        return;
+      }
+      if (!verifyCsrf(req, info)) {
+        sendJson(res, 403, { ok: false, error: 'invalid csrf token' });
+        return;
+      }
+      if (info.session && info.session.sid) {
+        sessions.delete(info.session.sid);
+        closeSseClientsForSid(info.session.sid, 'logout');
+      }
+      const secureAttr = isRequestHttps(req) ? '; Secure' : '';
+      sendJson(res, 200, { ok: true }, {
+        'Cache-Control': 'no-store',
+        'Set-Cookie': [
+          `grok_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
+          `grok_csrf=; SameSite=Strict; Path=/; Max-Age=0${secureAttr}`,
+        ],
       });
       return;
     }
@@ -2252,8 +2386,9 @@ function createWebServer(options) {
         sendJson(res, 403, { ok: false, error: 'forbidden origin' });
         return;
       }
-      const info = authenticateRequest(req, url);
+      const info = authenticateRequest(req, url, false);
       if (!info.ok) {
+        recordAuthFailure(ip);
         sendJson(res, 401, { ok: false, error: 'unauthorized' }, { 'Cache-Control': 'no-store' });
         return;
       }
@@ -2271,23 +2406,33 @@ function createWebServer(options) {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
-        sendJson(res, info.ok ? 403 : 401, { ok: false, error: info.ok ? 'forbidden' : 'unauthorized' });
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
       sendJson(res, 200, { ok: true, busy: running, auth, seq: eventSeq, epoch: conversationEpoch }, { 'Cache-Control': 'no-store' });
       return;
     }
 
-    // 4. Authenticated SSE stream with immutable delta catch-up
+    // 4. Authenticated SSE stream with immutable delta catch-up (?t= query auth allowed ONLY here)
     if (p === '/api/events') {
       if (req.method !== 'GET') {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendText(res, 403, 'forbidden');
+        return;
+      }
+      const info = authenticateRequest(req, url, true);
+      if (!info.ok) {
+        recordAuthFailure(ip);
         sendText(res, 403, 'forbidden');
         return;
       }
@@ -2329,7 +2474,7 @@ function createWebServer(options) {
         res.write(`data: ${JSON.stringify({ type: 'transcript', entries: session.transcript })}\n\n`);
       }
 
-      clients.add(res);
+      clients.set(res, { sid: info.session ? info.session.sid : '' });
       const cleanupClient = () => clients.delete(res);
       req.on('close', cleanupClient);
       res.on('close', cleanupClient);
@@ -2343,8 +2488,13 @@ function createWebServer(options) {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
         sendJson(res, 403, { ok: false, error: 'forbidden' });
         return;
       }
@@ -2372,9 +2522,14 @@ function createWebServer(options) {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
-        sendJson(res, info.ok ? 403 : 401, { ok: false, error: info.ok ? 'forbidden' : 'unauthorized' });
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
       let id;
@@ -2411,9 +2566,14 @@ function createWebServer(options) {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
-        sendJson(res, info.ok ? 403 : 401, { ok: false, error: info.ok ? 'forbidden' : 'unauthorized' });
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
       sendJson(res, 200, {
@@ -2430,9 +2590,14 @@ function createWebServer(options) {
         sendText(res, 405, 'method not allowed');
         return;
       }
-      const info = authenticateRequest(req, url);
-      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins) || !info.ok) {
-        sendJson(res, info.ok ? 403 : 401, { ok: false, error: info.ok ? 'forbidden' : 'unauthorized' });
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
         return;
       }
       if (!verifyCsrf(req, info)) {
@@ -2499,6 +2664,10 @@ function createWebServer(options) {
       serveFile(PUBLIC, path.join(PUBLIC, 'apple-touch-icon.png'), res, headOnly);
       return;
     }
+    if (p === '/favicon.ico') {
+      serveFile(PUBLIC, path.join(PUBLIC, 'icon-192.png'), res, headOnly);
+      return;
+    }
     if (p.startsWith('/public/')) {
       const file = safeJoin(PUBLIC, p.slice('/public'.length));
       if (file) { serveFile(PUBLIC, file, res, headOnly); return; }
@@ -2512,7 +2681,8 @@ function createWebServer(options) {
   });
 
   const pingInterval = setInterval(() => {
-    for (const res of Array.from(clients)) {
+    pruneExpiredSessions();
+    for (const res of Array.from(clients.keys())) {
       writeSseFrame(res, ': ping\n\n');
     }
   }, SSE_PING_MS);
@@ -2534,32 +2704,12 @@ function createWebServer(options) {
     activeHelperProcs.clear();
     flushStateSync();
 
-    for (const res of Array.from(clients)) {
+    for (const res of Array.from(clients.keys())) {
       try { res.end(); } catch (_) { /* ignore */ }
     }
     clients.clear();
 
-    const closePromise = new Promise((resolve) => {
-      let settled = false;
-      let closeTimer = null;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
-        resolve();
-      };
-      closeTimer = setTimeout(() => {
-        try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch (_) { /* ignore */ }
-        done();
-      }, 500);
-      if (closeTimer && typeof closeTimer.unref === 'function') closeTimer.unref();
-      try {
-        server.close(() => done());
-        if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
-      } catch (_) {
-        done();
-      }
-    });
+    const closePromise = closeHttpServerGracefully(server, 500);
 
     const drainProcs = Promise.all(procsToDrain.map((proc) => new Promise((resolve) => {
       if (!proc || proc.exitCode !== null || proc.signalCode !== null || typeof proc.once !== 'function') {
@@ -2606,10 +2756,12 @@ function createWebServer(options) {
             resolve(boundPort);
             return;
           }
-          liveIpc.start()
+          const ipcInstance = liveIpc;
+          ipcInstance.start()
             .then(() => resolve(boundPort))
             .catch((err) => {
               log.warn(`Live IPC server failed to start: ${(err && err.message) || String(err)}`);
+              if (liveIpc === ipcInstance) liveIpc = null;
               resolve(boundPort);
             });
         });
@@ -2679,7 +2831,8 @@ if (require.main === module) {
 
   app.start(cliOpts.port, 10).then((actualPort) => {
     const displayHost = cliOpts.bind === '::1' ? '[::1]' : cliOpts.bind;
-    const url = `http://${displayHost}:${actualPort}/#t=${app.token}`;
+    const baseUrl = `http://${displayHost}:${actualPort}/`;
+    const url = cliOpts.hasExplicitToken ? baseUrl : `${baseUrl}#t=${app.token}`;
     console.log('Grok Build web GUI');
     console.log('  cwd:  ' + cliOpts.cwd);
     console.log('  bind: ' + cliOpts.bind + ':' + actualPort);
@@ -2714,8 +2867,10 @@ module.exports = {
   SECURITY_HEADERS,
   safeJoin,
   tokensMatch,
+  redactSecrets,
   isAllowedHost,
   isAllowedOrigin,
+  isValidPushSubscription,
   defaultStatePathForCwd,
   coalesceEventsAtReadTime,
 };

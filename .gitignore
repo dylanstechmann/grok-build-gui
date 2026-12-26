@@ -1,5 +1,6 @@
 .grok-build-history/
 *.vsix
+*.vsix.sha256
 node_modules/
 .DS_Store
 *.log
