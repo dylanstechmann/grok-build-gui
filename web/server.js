@@ -139,6 +139,21 @@ function isLoopbackRemoteAddress(remote) {
   return r === '127.0.0.1' || r === '::1' || r === '::ffff:127.0.0.1';
 }
 
+function isRequestHttps(req, trustProxy) {
+  if (!req || typeof req !== 'object') return false;
+  if (req.socket && req.socket.encrypted) return true;
+  const remote = (req.socket && req.socket.remoteAddress) || '';
+  if (trustProxy && isLoopbackRemoteAddress(remote)) {
+    const hdr = req.headers && req.headers['x-forwarded-proto'];
+    const parts = String(hdr || '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length && parts[parts.length - 1] === 'https') return true;
+  }
+  return false;
+}
+
 function isAllowedPushHost(hostname) {
   const host = String(hostname || '').toLowerCase();
   if (!host || host.includes(':') || /^[\d.]+$/.test(host)) return false;
@@ -235,10 +250,20 @@ function isAllowedOrigin(originHeader, hostHeader, allowedHosts, publicOrigins) 
     if (publicOrigins && publicOrigins.size > 0) {
       const origLower = u.origin.toLowerCase();
       if (publicOrigins.has(origLower)) return true;
-      const hasHttpsForHost = Array.from(publicOrigins).some((o) => o === `https://${u.host.toLowerCase()}`);
-      if (hasHttpsForHost && u.protocol !== 'https:') return false;
-      const allHttps = Array.from(publicOrigins).every((o) => o.startsWith('https://'));
-      if (allHttps && !isLoopbackBind(u.hostname) && u.protocol !== 'https:') return false;
+      const uHostname = u.hostname.toLowerCase();
+      if (u.protocol !== 'https:' && !isLoopbackBind(uHostname)) {
+        const hasHttpsForHost = Array.from(publicOrigins).some((o) => {
+          try {
+            const po = new URL(o);
+            return po.protocol === 'https:' && po.hostname.toLowerCase() === uHostname;
+          } catch (_) {
+            return false;
+          }
+        });
+        if (hasHttpsForHost) return false;
+        const allHttps = Array.from(publicOrigins).every((o) => o.startsWith('https://'));
+        if (allHttps) return false;
+      }
     }
     return u.host.toLowerCase() === hostHeader.trim().toLowerCase();
   } catch (_) {
@@ -637,7 +662,7 @@ function createWebServer(options) {
         getState: () => ({
           mode: 'web',
           cwd: CWD,
-          busy: Boolean(running || summarizing),
+          busy: Boolean(running || summarizing || forking),
           trusted: trustWorkspace,
           epoch: conversationEpoch,
           state: snapshot(),
@@ -1019,6 +1044,17 @@ function createWebServer(options) {
       clients.delete(res);
       return;
     }
+    const meta = clients.get(res);
+    if (meta && meta.sid) {
+      const sess = sessions.get(meta.sid);
+      if (!sess || (Date.now() - sess.createdAt) > sessionTtlMs) {
+        if (sess) sessions.delete(meta.sid);
+        clients.delete(res);
+        log.info('Closed SSE stream (session expired).');
+        try { res.end(); } catch (_) { /* ignore */ }
+        return;
+      }
+    }
     if (typeof res.writableLength === 'number' && res.writableLength > MAX_SSE_BACKPRESSURE_BYTES) {
       log.warn('Dropping slow SSE client exceeding 1 MB backpressure limit.');
       clients.delete(res);
@@ -1036,6 +1072,7 @@ function createWebServer(options) {
     if (liveIpc && message && (message.type === 'state' || message.type === 'transcript')) {
       liveIpc.publish(message);
     }
+    pruneExpiredSessions();
     const frame = `data: ${JSON.stringify(message)}\n\n`;
     for (const res of Array.from(clients.keys())) {
       writeSseFrame(res, frame);
@@ -1046,6 +1083,7 @@ function createWebServer(options) {
     if (liveIpc && message && (message.type === 'event' || message.type === 'clear')) {
       liveIpc.publish(message);
     }
+    pruneExpiredSessions();
     const seq = ++eventSeq;
     const entry = Object.freeze({ seq, epoch: conversationEpoch, msg: message });
     eventBuffer.push(entry);
@@ -1222,9 +1260,9 @@ function createWebServer(options) {
     const seq = ++loadHistorySeq;
     const startEpoch = conversationEpoch;
     return enqueueHistoryOp(async () => {
-      if (seq !== loadHistorySeq || conversationEpoch !== startEpoch) return;
+      if (seq !== loadHistorySeq || conversationEpoch !== startEpoch) return false;
       const entry = await resolveHistoryEntry(id);
-      if (!entry || deletedHistoryIds.has(entry.id) || seq !== loadHistorySeq || conversationEpoch !== startEpoch) return;
+      if (!entry || deletedHistoryIds.has(entry.id) || seq !== loadHistorySeq || conversationEpoch !== startEpoch) return false;
       conversationEpoch++;
       cancelActiveSummary();
       stopChild(true);
@@ -1241,12 +1279,14 @@ function createWebServer(options) {
         lastContextWindow = computed.detectedContextWindow || null;
       }
       saveState();
+      pruneExpiredSessions();
       const curId = `${serverBootId}:${conversationEpoch}:${eventSeq}`;
       const stateObj = snapshot();
       if (liveIpc) liveIpc.publish({ type: 'state', state: stateObj });
       const stateFrame = `id: ${curId}\ndata: ${JSON.stringify({ type: 'state', state: stateObj })}\n\n`;
       for (const res of Array.from(clients.keys())) writeSseFrame(res, stateFrame);
       broadcastRaw({ type: 'transcript', entries: session.transcript });
+      return true;
     });
   }
 
@@ -1418,12 +1458,14 @@ function createWebServer(options) {
       return;
     }
     forking = true;
+    const forkStartEpoch = conversationEpoch;
     let forked = null;
     let snap = null;
     try {
       await enqueueHistoryOp(async () => {
+        if (conversationEpoch !== forkStartEpoch) return;
         const entry = await resolveHistoryEntry(id);
-        if (!entry || deletedHistoryIds.has(entry.id)) return;
+        if (!entry || deletedHistoryIds.has(entry.id) || conversationEpoch !== forkStartEpoch) return;
         const now = new Date().toISOString();
         const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
         snap = sanitizeTranscriptEvents(entry.transcript || []);
@@ -1448,9 +1490,10 @@ function createWebServer(options) {
         }
         saveState();
       });
-      if (!forked) return;
-      await loadHistoryEntry(forked.id, { resetContextBar: true });
+      if (!forked || conversationEpoch !== forkStartEpoch) return;
+      const loaded = await loadHistoryEntry(forked.id, { resetContextBar: true });
       broadcastRaw({ type: 'history', entries: sortedConversations() });
+      if (!loaded || activeConversationId !== forked.id) return;
 
       const forkId = forked.id;
       const startEpoch = conversationEpoch;
@@ -1573,6 +1616,7 @@ function createWebServer(options) {
     }
 
     const turnId = ++activeTurnId;
+    loadHistorySeq++;
     const turnEpoch = conversationEpoch;
     running = true;
     const effectiveModel = config.model || defaultModel || '';
@@ -2075,17 +2119,8 @@ function createWebServer(options) {
     return remote;
   }
 
-  function isRequestHttps(req) {
-    if (req.socket && req.socket.encrypted) return true;
-    const remote = (req.socket && req.socket.remoteAddress) || '';
-    if (trustProxy && isLoopbackRemoteAddress(remote)) {
-      const parts = String(req.headers['x-forwarded-proto'] || '')
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      if (parts.length && parts[parts.length - 1] === 'https') return true;
-    }
-    return false;
+  function isReqHttps(req) {
+    return isRequestHttps(req, trustProxy);
   }
 
   function isAuthRateLimited(ip) {
@@ -2128,8 +2163,9 @@ function createWebServer(options) {
     const hdr = req.headers['x-grok-token'];
     if (typeof hdr === 'string' && hdr) return hdr;
     const authHdr = req.headers.authorization;
-    if (typeof authHdr === 'string' && authHdr.startsWith('Bearer ')) {
-      return authHdr.slice(7).trim();
+    if (typeof authHdr === 'string') {
+      const m = authHdr.match(/^Bearer\s+(.+)$/i);
+      if (m && m[1]) return m[1].trim();
     }
     return '';
   }
@@ -2330,7 +2366,7 @@ function createWebServer(options) {
           sessions.delete(oldest);
           closeSseClientsForSid(oldest, 'session evicted');
         }
-        const secureAttr = isRequestHttps(req) ? '; Secure' : '';
+        const secureAttr = isReqHttps(req) ? '; Secure' : '';
         const maxAgeSec = Math.max(1, Math.floor(sessionTtlMs / 1000));
         sendJson(res, 200, { ok: true, csrfToken: csrf }, {
           'Cache-Control': 'no-store',
@@ -2362,11 +2398,21 @@ function createWebServer(options) {
         sendJson(res, 403, { ok: false, error: 'invalid csrf token' });
         return;
       }
-      if (info.session && info.session.sid) {
-        sessions.delete(info.session.sid);
-        closeSseClientsForSid(info.session.sid, 'logout');
+      let sidToRevoke = (info.session && info.session.sid) || '';
+      if (!sidToRevoke) {
+        const cookies = parseCookies(req.headers.cookie);
+        if (cookies.grok_sid) {
+          const sess = sessions.get(cookies.grok_sid);
+          if (sess && tokensMatch(cookies.grok_sid, sess.sid)) {
+            sidToRevoke = sess.sid;
+          }
+        }
       }
-      const secureAttr = isRequestHttps(req) ? '; Secure' : '';
+      if (sidToRevoke) {
+        sessions.delete(sidToRevoke);
+        closeSseClientsForSid(sidToRevoke, 'logout');
+      }
+      const secureAttr = isReqHttps(req) ? '; Secure' : '';
       sendJson(res, 200, { ok: true }, {
         'Cache-Control': 'no-store',
         'Set-Cookie': [
@@ -2751,6 +2797,9 @@ function createWebServer(options) {
         server.once('error', onError);
         server.listen(p, BIND, () => {
           server.removeListener('error', onError);
+          server.on('error', (err) => {
+            log.warn(`Web HTTP server error: ${(err && err.message) || String(err)}`);
+          });
           boundPort = server.address().port;
           if (!liveIpc) {
             resolve(boundPort);
@@ -2870,6 +2919,7 @@ module.exports = {
   redactSecrets,
   isAllowedHost,
   isAllowedOrigin,
+  isRequestHttps,
   isValidPushSubscription,
   defaultStatePathForCwd,
   coalesceEventsAtReadTime,

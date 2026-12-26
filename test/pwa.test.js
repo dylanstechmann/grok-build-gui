@@ -1429,3 +1429,227 @@ test('pwa/bridge.js: pairDialog cancel guard, synchronous Notification.requestPe
   assert.deepEqual(callOrder, ['requestPermission', 'getSubscription', 'subscribe']);
   assert.equal(pairEls.alertsBtn.disabled, false);
 });
+
+test('pwa/v0.8.2 edge cases: mixed publicOrigin scheme downgrade, isRequestHttps loopback check, expired SSE push block, Bearer+cookie logout revocation, case-insensitive bearer, and bridge pageshow/onerror races', async () => {
+  // 1. Mixed publicOrigins + custom port http:// scheme downgrade MUST be rejected
+  assert.equal(
+    webMod.isAllowedOrigin(
+      'http://box.tailnet.ts.net:8765',
+      'box.tailnet.ts.net:8765',
+      new Set(['box.tailnet.ts.net', 'lan.local']),
+      new Set(['https://box.tailnet.ts.net', 'http://lan.local:8765'])
+    ),
+    false,
+    'http:// downgrade on custom port for an https:// publicOrigin hostname must be rejected even with mixed http:// publicOrigins'
+  );
+  assert.equal(
+    webMod.isAllowedOrigin(
+      'http://box.tailnet.ts.net',
+      'box.tailnet.ts.net',
+      new Set(['box.tailnet.ts.net', 'lan.local']),
+      new Set(['https://box.tailnet.ts.net:8443', 'http://lan.local:8765'])
+    ),
+    false,
+    'http:// downgrade on default port for an https://host:port publicOrigin hostname must be rejected'
+  );
+  assert.equal(
+    webMod.isAllowedOrigin(
+      'http://lan.local:8765',
+      'lan.local:8765',
+      new Set(['box.tailnet.ts.net', 'lan.local']),
+      new Set(['https://box.tailnet.ts.net', 'http://lan.local:8765'])
+    ),
+    true,
+    'explicitly listed http:// publicOrigin remains allowed'
+  );
+
+  // 2. isRequestHttps verifies loopback remoteAddress and rightmost X-Forwarded-Proto
+  assert.equal(
+    webMod.isRequestHttps({ socket: { remoteAddress: '192.168.1.50' }, headers: { 'x-forwarded-proto': 'https' } }, true),
+    false,
+    'non-loopback remoteAddress must never be trusted for X-Forwarded-Proto'
+  );
+  assert.equal(
+    webMod.isRequestHttps({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-proto': 'http, https' } }, true),
+    true,
+    'loopback remoteAddress with rightmost X-Forwarded-Proto=https must be treated as HTTPS'
+  );
+  assert.equal(
+    webMod.isRequestHttps({ socket: { remoteAddress: '::ffff:127.0.0.1' }, headers: { 'x-forwarded-proto': 'https, http' } }, true),
+    false,
+    'loopback remoteAddress with rightmost X-Forwarded-Proto=http must NOT be treated as HTTPS'
+  );
+  assert.equal(
+    webMod.isRequestHttps({ socket: { remoteAddress: '127.0.0.1' }, headers: { 'x-forwarded-proto': 'https' } }, false),
+    false,
+    'without trustProxy, X-Forwarded-Proto must be ignored'
+  );
+
+  // 3. Server HTTP checks: case-insensitive Bearer, Bearer+Cookie logout revocation, and expired SSE receives ZERO broadcasts
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v82-edge-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v82-edge-c-'));
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'edge-case-secret-token-4444',
+    sessionTtlMs: 140,
+    logger: { info() {}, warn() {}, error() {} },
+    spawn: () => makeFakeProc(),
+  });
+  const port = await app.start(0, 0);
+  try {
+    // 3a. Lowercase `bearer` accepted per RFC 7235
+    const bearerRes = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, Authorization: `bearer ${app.token}` },
+    });
+    assert.equal(bearerRes.status, 200, 'case-insensitive Authorization: bearer must succeed');
+
+    // 3b. POST /api/auth/logout with BOTH Authorization: Bearer AND Cookie: grok_sid revokes the cookie session & closes its SSE
+    const pair1 = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: app.token }),
+    });
+    const cookies1 = extractCookies(pair1.headers['set-cookie']);
+    let sse1Ended = false;
+    const sse1 = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: '/api/events',
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header },
+      }, (res) => {
+        res.on('data', () => {});
+        res.on('end', () => { sse1Ended = true; });
+        resolve({ close: () => req.destroy() });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    const hybridLogout = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth/logout',
+      headers: { Host: `127.0.0.1:${port}`, Authorization: `Bearer ${app.token}`, Cookie: cookies1.header },
+    });
+    assert.equal(hybridLogout.status, 200);
+    await waitFor(() => sse1Ended === true, 1500);
+    sse1.close();
+    const afterHybridLogout = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, Cookie: cookies1.header },
+    });
+    assert.equal(afterHybridLogout.status, 401, 'Bearer+Cookie logout must revoke the server-side grok_sid session');
+
+    // 3c. Expired cookie session SSE is closed BEFORE receiving any post-expiry broadcast (no 15s ping wait!)
+    const pair2 = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: app.token }),
+    });
+    const cookies2 = extractCookies(pair2.headers['set-cookie']);
+    let postExpiryData = '';
+    let sse2Ended = false;
+    const sse2 = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'GET',
+        path: '/api/events',
+        headers: { Host: `127.0.0.1:${port}`, Cookie: cookies2.header },
+      }, (res) => {
+        res.setEncoding('utf8');
+        let initialDone = false;
+        res.on('data', (chunk) => {
+          if (initialDone) postExpiryData += chunk;
+          if (chunk.includes('"type":"transcript"')) initialDone = true;
+        });
+        res.on('end', () => { sse2Ended = true; });
+        resolve({ close: () => req.destroy() });
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    await new Promise((r) => setTimeout(r, 180));
+    app.handleMessage({ type: 'signIn' });
+    await waitFor(() => sse2Ended === true, 1500);
+    sse2.close();
+    assert.equal(postExpiryData.includes('grok login'), false, 'expired SSE stream must never receive post-expiry broadcasts');
+  } finally {
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+
+  // 4. bridge.js: non-persisted initial pageshow leaves CONNECTING EventSource intact, and stale onerror 401 probe cannot clobber re-paired session
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8');
+  const winL = {};
+  const docL = {};
+  const esList = [];
+  let resolveStaleProbe = null;
+  let sessionCallCount = 0;
+  const pairDlg = {
+    open: false,
+    _ls: {},
+    classList: { add() {}, remove() {} },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    addEventListener(ev, fn) { this._ls[ev] = fn; },
+  };
+  const pairInp = { value: '', _ls: {}, focus() {}, addEventListener(ev, fn) { this._ls[ev] = fn; } };
+  const pairSub = { _ls: {}, addEventListener(ev, fn) { this._ls[ev] = fn; } };
+  const els = { pairDialog: pairDlg, pairTokenInput: pairInp, pairSubmit: pairSub, pairError: { textContent: '', classList: { add() {}, remove() {} } } };
+  const sb = {
+    location: { search: '', pathname: '/', hash: '#t=initial-token-123456' },
+    history: { replaceState() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    URLSearchParams,
+    EventSource: class {
+      constructor(u) { this.url = u; this.readyState = 0; esList.push(this); }
+      close() { this.readyState = 2; }
+    },
+    document: {
+      cookie: '',
+      visibilityState: 'visible',
+      getElementById: (id) => els[id] || null,
+      addEventListener: (e, f) => { (docL[e] ||= []).push(f); },
+    },
+    fetch: async (url) => {
+      if (url === '/api/auth') return { ok: true, status: 200, json: async () => ({ ok: true, csrfToken: 'c-edge' }) };
+      if (url === '/api/auth/session') {
+        sessionCallCount++;
+        if (sessionCallCount === 2) {
+          // Slow stale probe triggered by onerror on ES #1
+          return new Promise((r) => { resolveStaleProbe = r; });
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, mode: 'cookie', csrfToken: 'c-edge' }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    window: { addEventListener: (e, f) => { (winL[e] ||= []).push(f); }, open() {} },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(bridgeSrc, sb, { filename: 'web/public/bridge.js' });
+  sb.window.acquireVsCodeApi();
+  await waitFor(() => esList.length === 1);
+  assert.equal(esList[0].readyState, 0);
+  // Non-persisted initial pageshow while ES is CONNECTING must NOT close ES #1!
+  (winL.pageshow || []).forEach((fn) => fn({ persisted: false }));
+  assert.equal(esList.length, 1, 'non-persisted pageshow must not kill a CONNECTING EventSource');
+  assert.equal(esList[0].readyState, 0);
+
+  // Trigger closed onerror on ES #1 -> kicks off slow session probe; reconnect via visibilitychange BEFORE probe resolves
+  esList[0].readyState = 2;
+  esList[0].onerror();
+  await waitFor(() => typeof resolveStaleProbe === 'function');
+  (docL.visibilitychange || []).forEach((fn) => fn());
+  assert.equal(esList.length, 2, 'reconnectNow creates ES #2');
+  resolveStaleProbe({ ok: false, status: 401, json: async () => ({ ok: false }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(pairDlg.open, false, 'stale onerror 401 probe from ES #1 must not pop up #pairDialog over active ES #2');
+});

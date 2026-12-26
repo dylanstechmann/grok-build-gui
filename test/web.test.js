@@ -759,3 +759,108 @@ test('web/server.js: loadHistoryEntry synchronizes with historyQueue + loadHisto
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   }
 });
+
+test('web/server.js & extension.js: superseded forkHistory/forkConversation does not hijack newChat or spawn orphaned summary, and runTurn invalidates stale queued loadHistory', async () => {
+  const { loadExtensionHarness } = require('./helpers');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web6-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web6-c-'));
+  const histDir = path.join(tmpCwd, '.grok-build-history');
+  fs.mkdirSync(histDir, { recursive: true });
+  const nowIso = new Date().toISOString();
+  fs.writeFileSync(path.join(histDir, 'conv-src.json'), JSON.stringify({
+    id: 'conv-src',
+    title: 'Source Chat',
+    preview: 'hello',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    turnCount: 1,
+    transcript: [{ kind: 'turn_start', prompt: 'Hello source' }],
+  }));
+
+  let summarySpawns = 0;
+  const turnProcs = [];
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    trustWorkspace: true,
+    token: 'tok-web6-fork-1234',
+    logger: { info() {}, warn() {}, error() {} },
+    spawn: (_bin, args) => {
+      const p = makeFakeProc();
+      if (args.includes('--max-turns')) summarySpawns++;
+      if (args.includes('streaming-messages-json')) turnProcs.push(p);
+      return p;
+    },
+  });
+  await app.start(0, 0);
+  try {
+    app.handleMessage({ type: 'listHistory' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 1. forkHistory immediately superseded by newChat must NOT hijack activeConversationId or spawn orphaned summary
+    app.handleMessage({ type: 'forkHistory', id: 'conv-src' });
+    app.handleMessage({ type: 'newChat' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(summarySpawns, 0, 'superseded web forkHistory must not spawn orphaned summary');
+    assert.equal(app.snapshot().summarizing, false, 'superseded web forkHistory must leave summarizing=false');
+    assert.equal(app.snapshot().activeConversationId, null, 'superseded web forkHistory must not overwrite newChat activeConversationId');
+
+    // 2. Queued loadHistory superseded synchronously by runTurn must NOT kill the just-started turn
+    app.handleMessage({ type: 'loadHistory', id: 'conv-src' });
+    app.handleMessage({ type: 'send', text: 'Fresh prompt wins' });
+    await waitFor(() => turnProcs.length === 1);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(app.snapshot().busy, true, 'stale queued loadHistory must not stop newly started runTurn');
+    assert.equal(turnProcs[0].killSigs.length, 0, 'stale queued loadHistory must not SIGTERM running turn');
+    turnProcs[0].exitCode = 0;
+    turnProcs[0].emit('close', 0, null);
+    await waitFor(() => app.snapshot().busy === false);
+  } finally {
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+
+  // 3. extension.js forkConversation superseded by newChat must NOT spawn orphaned summary
+  const extWs = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext6-ws-'));
+  const extHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext6-h-'));
+  const extHistDir = path.join(extWs, '.grok-build-history');
+  fs.mkdirSync(extHistDir, { recursive: true });
+  fs.writeFileSync(path.join(extHistDir, 'ext-src.json'), JSON.stringify({
+    id: 'ext-src',
+    title: 'Ext Source',
+    preview: 'hi',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    turnCount: 1,
+    transcript: [{ kind: 'turn_start', prompt: 'Hi ext' }],
+  }));
+  let extSummaries = 0;
+  const h = loadExtensionHarness({
+    isTrusted: true,
+    tmpDir: extWs,
+    tmpHome: extHome,
+    onSpawn: (_bin, args, proc) => {
+      if (args.includes('--max-turns')) extSummaries++;
+      if (args[0] === 'models') {
+        setImmediate(() => { proc.stdout.emit('data', 'Logged in\n* grok-4.7\n'); proc.exitCode = 0; proc.emit('close', 0, null); });
+      }
+    },
+  });
+  try {
+    const view = h.mountChatView();
+    await view.send({ type: 'ready' });
+    await view.send({ type: 'listHistory' });
+    // Trigger forkConversation then immediately supersede with newChat
+    const forkP = view.send({ type: 'forkHistory', id: 'ext-src' });
+    const newP = view.send({ type: 'newChat' });
+    await Promise.all([forkP, newP]);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(extSummaries, 0, 'superseded extension forkConversation must not spawn orphaned summary');
+  } finally {
+    await h.ext.deactivate();
+    h.cleanup();
+    fs.rmSync(extWs, { recursive: true, force: true });
+    fs.rmSync(extHome, { recursive: true, force: true });
+  }
+});

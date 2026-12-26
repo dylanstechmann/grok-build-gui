@@ -53,6 +53,7 @@
   let hadConnected = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
+  let connectGen = 0;
   let lastReconnectAt = 0;
   const RECONNECT_DEBOUNCE_MS = 500;
   let authReady = false;
@@ -296,8 +297,10 @@
   function connect() {
     if (source) return;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    const myGen = ++connectGen;
     source = new EventSource(authUrl('/api/events'));
     source.onopen = () => {
+      if (myGen !== connectGen) return;
       reconnectAttempt = 0;
       if (hadConnected && disconnectedNotified) {
         dispatchNotice('Reconnected to local Grok web server.');
@@ -310,6 +313,7 @@
       }
     };
     source.onerror = () => {
+      if (myGen !== connectGen) return;
       // Reset stuck busy state on disconnect without triggering queued prompt auto-dequeue;
       // server will push authoritative state on reconnect.
       deliver({ type: 'state', state: { busy: false, _disconnected: true } });
@@ -328,19 +332,24 @@
             credentials: 'same-origin',
             headers: buildAuthHeaders(),
           }).then((res) => {
+            if (myGen !== connectGen) return;
             if (res && (res.status === 401 || res.status === 403)) {
               authReady = false;
               showPairDialog('Session expired — enter your access token to reconnect.');
             } else {
               scheduleReconnect();
             }
-          }).catch(() => scheduleReconnect());
+          }).catch(() => {
+            if (myGen !== connectGen) return;
+            scheduleReconnect();
+          });
         } else {
           scheduleReconnect();
         }
       }
     };
     source.onmessage = (e) => {
+      if (myGen !== connectGen) return;
       if (e && typeof e.lastEventId === 'string' && e.lastEventId) {
         lastEventId = e.lastEventId;
       }
@@ -564,7 +573,7 @@
     }
     if (typeof window !== 'undefined' && window && typeof window.addEventListener === 'function') {
       window.addEventListener('pageshow', (e) => {
-        if (!e || e.persisted || !source || source.readyState !== 1) reconnectNow();
+        if (!e || e.persisted || !source || source.readyState === 2) reconnectNow();
       });
       window.addEventListener('online', () => reconnectNow());
     }

@@ -547,7 +547,22 @@ test('live-ipc: v0.8.2 hardening — symlink refusal, 415/413/400, Last-Event-ID
   const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-c-'));
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-out-'));
 
-  // 1. Symlinked ~/.grok/gui-live directory is refused
+  // 1. Symlinked ~/.grok parent directory AND symlinked ~/.grok/gui-live directory are refused
+  const symParentHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-v82-symp-'));
+  fs.symlinkSync(outsideDir, path.join(symParentHome, '.grok'));
+  const symParentIpc = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: symParentHome,
+    cwd: tmpCwd,
+    getEpoch: () => 0,
+    getState: () => ({}),
+  });
+  await symParentIpc.start();
+  assert.equal(symParentIpc.getDiscoveryFile(), null, 'symlinked ~/.grok parent directory must be refused');
+  assert.equal(fs.readdirSync(outsideDir).length, 0, 'must not create gui-live or write discovery file through symlinked ~/.grok');
+  await symParentIpc.stop();
+  fs.rmSync(symParentHome, { recursive: true, force: true });
+
   fs.mkdirSync(path.join(tmpHome, '.grok'), { recursive: true });
   fs.symlinkSync(outsideDir, path.join(tmpHome, '.grok', 'gui-live'));
   const symDirLogs = [];
@@ -819,6 +834,30 @@ test('live-ipc: v0.8.2 hardening — symlink refusal, 415/413/400, Last-Event-ID
       await failWeb.shutdown();
       fs.rmSync(failHome, { recursive: true, force: true });
       fs.rmSync(failCwd, { recursive: true, force: true });
+    }
+
+    // Verify start() failure ALSO nulls liveIpc in extension.js
+    const origExtCreateServer = http.createServer;
+    http.createServer = function (...args) {
+      const s = origExtCreateServer.apply(this, args);
+      s.listen = () => {
+        setImmediate(() => s.emit('error', Object.assign(new Error('EACCES'), { code: 'EACCES' })));
+        return s;
+      };
+      return s;
+    };
+    const failExtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-fail-ext-h-'));
+    const failExtWs = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-fail-ext-w-'));
+    const hFail = loadExtensionHarness({ isTrusted: true, tmpDir: failExtWs, tmpHome: failExtHome });
+    try {
+      await waitFor(() => hFail.ext._internal.getLiveIpc() === null, 1500);
+      assert.equal(hFail.ext._internal.getLiveIpc(), null, 'extension.js must null liveIpc when start() fails');
+    } finally {
+      http.createServer = origExtCreateServer;
+      await hFail.ext.deactivate();
+      hFail.cleanup();
+      fs.rmSync(failExtHome, { recursive: true, force: true });
+      fs.rmSync(failExtWs, { recursive: true, force: true });
     }
   } finally {
     await h.ext.deactivate();

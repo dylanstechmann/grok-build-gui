@@ -612,7 +612,7 @@ async function loadHistoryEntry(id, opts) {
   const startEpoch = conversationEpoch;
   await ensureDurableHistoryMerged();
   const entry = await resolveFullEntry(id);
-  if (!entry || seq !== loadHistorySeq || conversationEpoch !== startEpoch) return;
+  if (!entry || seq !== loadHistorySeq || conversationEpoch !== startEpoch) return false;
 
   conversationEpoch++;
   cancelActiveSummary();
@@ -640,16 +640,16 @@ async function loadHistoryEntry(id, opts) {
   const snapActiveId = activeConversationId;
   const snapStats = sessionStats;
   if (ctx) {
-    if (seq !== loadHistorySeq) return;
+    if (seq !== loadHistorySeq) return false;
     await ctx.workspaceState.update(TRANSCRIPT_KEY, snapTranscript);
-    if (seq !== loadHistorySeq) return;
+    if (seq !== loadHistorySeq) return false;
     await ctx.workspaceState.update(SESSION_KEY, snapSid);
-    if (seq !== loadHistorySeq) return;
+    if (seq !== loadHistorySeq) return false;
     await ctx.workspaceState.update(ACTIVE_CONV_KEY, snapActiveId);
-    if (seq !== loadHistorySeq) return;
+    if (seq !== loadHistorySeq) return false;
     await ctx.workspaceState.update(STATS_KEY, snapStats);
   }
-  if (seq !== loadHistorySeq) return;
+  if (seq !== loadHistorySeq) return false;
   refreshUi();
   postChat({ type: 'transcript', entries: snapTranscript });
   if (snapSid && isWorkspaceTrusted()) {
@@ -661,6 +661,7 @@ async function loadHistoryEntry(id, opts) {
     if (panel) panel.reveal();
     else await focusChat();
   } catch (_) { /* focusing is best-effort */ }
+  return true;
 }
 
 async function deleteHistoryEntry(id) {
@@ -669,6 +670,8 @@ async function deleteHistoryEntry(id) {
   await ensureDurableHistoryMerged();
   return enqueueHistoryOp(async () => {
     deletedHistoryIds.add(sid);
+    transcriptCache.delete(sid);
+    legacyTranscripts.delete(sid);
     historyMutationGen++;
     await deleteHistoryFileInternal(sid);
     conversations = conversations.filter((c) => c.id !== sid);
@@ -1226,12 +1229,15 @@ async function forkConversation(id) {
     return;
   }
   forking = true;
+  const forkStartEpoch = conversationEpoch;
   let forked = null;
   let snap = null;
+  let loaded = false;
   try {
     await ensureDurableHistoryMerged();
+    if (conversationEpoch !== forkStartEpoch) return;
     const entry = await resolveFullEntry(id);
-    if (!entry) return;
+    if (!entry || conversationEpoch !== forkStartEpoch) return;
     const now = new Date().toISOString();
     const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
     snap = sanitizeTranscriptEvents(entry.transcript || []);
@@ -1247,7 +1253,9 @@ async function forkConversation(id) {
       transcript: snap,
     };
 
+    let committed = false;
     await enqueueHistoryOp(async () => {
+      if (conversationEpoch !== forkStartEpoch) return;
       // Set activeConversationId BEFORE trimming so the newly forked conversation is never evicted.
       activeConversationId = forked.id;
       historyMutationGen++;
@@ -1257,14 +1265,16 @@ async function forkConversation(id) {
       await writeHistoryFileInternal(forked);
       await persistConversationMetadata();
       await persistActiveConversationId();
+      committed = true;
     });
+    if (!committed || conversationEpoch !== forkStartEpoch) return;
 
-    await loadHistoryEntry(forked.id, { resetContextBar: true });
+    loaded = await loadHistoryEntry(forked.id, { resetContextBar: true });
     broadcastHistory();
   } finally {
     forking = false;
   }
-  if (!forked) return;
+  if (!forked || !loaded || activeConversationId !== forked.id) return;
 
   if (!isWorkspaceTrusted()) {
     postChat({ type: 'event', event: { kind: 'addNotice', text: 'Fork created (workspace untrusted — skipping automatic summary call).' } });
@@ -2125,6 +2135,7 @@ async function runTurn(text, displayPrompt) {
   }
 
   const turnId = ++activeTurnId;
+  loadHistorySeq++;
   const turnEpoch = conversationEpoch;
   running = true;
   const st = currentState();
@@ -2616,7 +2627,7 @@ function startLiveIpcIfTrusted() {
     getState: () => ({
       mode: 'vscode',
       cwd: workspaceCwd(),
-      busy: Boolean(running || summarizing),
+      busy: Boolean(running || summarizing || forking),
       trusted: isWorkspaceTrusted(),
       epoch: conversationEpoch,
       state: currentState(),
