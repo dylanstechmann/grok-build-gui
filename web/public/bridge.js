@@ -7,12 +7,18 @@
 // - Delta SSE catch-up (`?after=<bootId>:<epoch>:<seq>`) + iOS foreground reconnect
 // - Markdown Blob download + Service Worker + user-gesture Web Push opt-in
 (function () {
-  const params = new URLSearchParams(typeof location !== 'undefined' ? (location.search || '') : '');
+  const rawSearch = typeof location !== 'undefined' ? (location.search || '') : '';
+  const rawHash = typeof location !== 'undefined' ? (location.hash || '') : '';
+  const params = new URLSearchParams(rawSearch);
+  const hashStr = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+  const hashParams = new URLSearchParams(hashStr);
+  const initialHashToken = hashParams.get('t') || '';
   const initialQueryToken = params.get('t') || '';
+  const initialToken = initialHashToken || initialQueryToken;
   const initialAction = params.get('action') || '';
   const TAB_TOKEN_KEY = 'grokTabToken';
 
-  let tabToken = initialQueryToken;
+  let tabToken = initialToken;
   if (!tabToken) {
     try {
       if (typeof sessionStorage !== 'undefined' && sessionStorage) {
@@ -21,13 +27,20 @@
     } catch (_) { /* ignore */ }
   }
 
-  // Always strip `?t=` from the visible URL bar immediately.
-  if (initialQueryToken && typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
+  // Always strip `#t=` and `?t=` from the visible URL bar immediately.
+  if ((initialHashToken || initialQueryToken) && typeof history !== 'undefined' && history && typeof history.replaceState === 'function') {
     try {
-      const cleanParams = new URLSearchParams(location.search || '');
+      const cleanParams = new URLSearchParams(rawSearch);
       cleanParams.delete('t');
       const qs = cleanParams.toString();
-      const nextUrl = (location.pathname || '/') + (qs ? '?' + qs : '') + (location.hash || '');
+      let nextHash = rawHash;
+      if (initialHashToken) {
+        const cleanHash = new URLSearchParams(hashStr);
+        cleanHash.delete('t');
+        const hs = cleanHash.toString();
+        nextHash = hs ? '#' + hs : '';
+      }
+      const nextUrl = (location.pathname || '/') + (qs ? '?' + qs : '') + nextHash;
       history.replaceState(null, '', nextUrl);
     } catch (_) { /* ignore */ }
   }

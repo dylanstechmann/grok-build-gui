@@ -44,13 +44,14 @@ h1, h2, h3 { text-wrap: balance; }
 
 .topbar {
   container-type: inline-size;
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   padding: max(8px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
   border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,.25));
   background: var(--vscode-sideBar-background, transparent);
   position: sticky; top: 0; z-index: 5;
+  max-width: 100%;
 }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 600; white-space: nowrap; min-width: 0; }
 .brand .title { margin: 0; font-size: inherit; font-weight: inherit; line-height: 1.2; }
 .untrusted-banner {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
@@ -67,12 +68,12 @@ h1, h2, h3 { text-wrap: balance; }
 .dot.on { background: var(--vscode-testing-iconPassed, #3fb950); }
 .dot.off { background: var(--vscode-testing-iconFailed, #f85149); }
 
-.controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; min-width: 0; flex: 1 1 auto; max-width: 100%; }
 
 select {
   background: var(--vscode-dropdown-background);
   border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
-  border-radius: 6px; padding: 3px 6px; outline: none; max-width: 190px;
+  border-radius: 6px; padding: 3px 6px; outline: none; max-width: min(190px, 100%); min-width: 0;
 }
 select:focus-visible { border-color: var(--vscode-focusBorder); }
 
@@ -89,8 +90,23 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
 .transcript::-webkit-scrollbar { width: 10px; }
 .transcript::-webkit-scrollbar-thumb { background: var(--vscode-scrollbarSlider-background); border-radius: 10px; }
 
-.welcome { max-width: 620px; margin: 8vh auto 0; text-align: center; color: var(--vscode-descriptionForeground); }
+.welcome { max-width: 620px; width: 100%; margin: 8vh auto 0; text-align: center; color: var(--vscode-descriptionForeground); padding: 0 4px; }
 .welcome h1, .welcome h2 { font-size: 18px; margin: 0 0 6px; color: var(--vscode-foreground); }
+.welcome code { overflow-wrap: anywhere; }
+.welcome-signin {
+  margin: 14px auto 0; padding: 12px 14px; border-radius: 10px;
+  border: 1px solid var(--vscode-inputValidation-warningBorder, rgba(210, 153, 34, .45));
+  background: var(--vscode-editorWidget-background, rgba(128,128,128,.08));
+  text-align: left; max-width: 460px;
+}
+.welcome-signin-msg { margin: 0 0 10px; color: var(--vscode-foreground); font-weight: 500; text-wrap: pretty; }
+.welcome-signin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.welcome-signin-btn {
+  background: var(--vscode-button-background); color: var(--vscode-button-foreground);
+  border: none; border-radius: 6px; padding: 6px 14px; cursor: pointer; font-weight: 600;
+}
+.welcome-signin-btn:hover { background: var(--vscode-button-hoverBackground); }
+.welcome-signin-hint { font-size: 11.5px; }
 .welcome .keys { margin-top: 16px; display: grid; gap: 6px; font-size: 12px; }
 .welcome kbd {
   background: var(--vscode-keybindingLabel-background, rgba(128,128,128,.17));
@@ -98,7 +114,7 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
   border-radius: 4px; padding: 1px 5px; font-family: var(--vscode-editor-font-family);
 }
 
-.turn { max-width: 900px; margin: 0 auto 22px; }
+.turn { max-width: 900px; width: 100%; min-width: 0; margin: 0 auto 22px; }
 .turn-time {
   text-align: right; font-size: 10px; color: var(--vscode-descriptionForeground);
   margin-bottom: 3px;
@@ -116,9 +132,9 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
   padding: 9px 26px 9px 13px; border-radius: 12px 12px 3px 12px; white-space: pre-wrap; word-break: break-word;
 }
 
-.assistant { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
+.assistant { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }
 
-.text { line-height: 1.55; word-break: break-word; }
+.text { line-height: 1.55; word-break: break-word; min-width: 0; max-width: 100%; }
 .text p { margin: 0 0 8px; text-wrap: pretty; }
 .text p:last-child { margin-bottom: 0; }
 .text h2, .text h3, .text h4 { margin: 12px 0 6px; font-size: 14px; }
@@ -129,14 +145,14 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
   margin: 6px 0; padding: 2px 10px; border-left: 3px solid var(--vscode-textBlockQuote-border, rgba(128,128,128,.45));
   color: var(--vscode-descriptionForeground);
 }
-.text a { color: var(--vscode-textLink-foreground); cursor: pointer; text-decoration: none; }
+.text a { color: var(--vscode-textLink-foreground); cursor: pointer; text-decoration: none; overflow-wrap: anywhere; }
 .text a:hover { text-decoration: underline; }
 .text code, .toolargs code {
   font-family: var(--vscode-editor-font-family); font-size: .93em;
   background: var(--vscode-textCodeBlock-background, rgba(128,128,128,.17));
-  padding: 1px 4px; border-radius: 4px;
+  padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere;
 }
-.tablewrap { overflow-x: auto; margin: 8px 0; }
+.tablewrap { overflow-x: auto; margin: 8px 0; max-width: 100%; }
 .text table { border-collapse: collapse; width: 100%; font-size: 12px; }
 .text th, .text td {
   border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.3));
@@ -144,14 +160,14 @@ button.icon:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,1
 }
 .text th { background: var(--vscode-textCodeBlock-background, rgba(128,128,128,.12)); font-weight: 600; }
 
-.code { border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.25)); border-radius: 8px; overflow: hidden; margin: 6px 0; }
+.code { border: 1px solid var(--vscode-panel-border, rgba(128,128,128,.25)); border-radius: 8px; overflow: hidden; margin: 6px 0; max-width: 100%; min-width: 0; }
 .codehead {
   display: flex; justify-content: space-between; align-items: center;
   padding: 3px 8px; font-size: 11px; color: var(--vscode-descriptionForeground);
   background: var(--vscode-textCodeBlock-background, rgba(128,128,128,.12));
 }
-.copy { background: transparent; border: none; color: var(--vscode-textLink-foreground); cursor: pointer; font-size: 11px; }
-pre { margin: 0; padding: 10px 12px; overflow-x: auto; }
+.copy { background: transparent; border: none; color: var(--vscode-textLink-foreground); cursor: pointer; font-size: 11px; display: inline-flex; align-items: center; justify-content: center; }
+pre { margin: 0; padding: 10px 12px; overflow-x: auto; max-width: 100%; }
 pre code { font-family: var(--vscode-editor-font-family); font-size: var(--vscode-editor-font-size, 12px); background: none; padding: 0; }
 
 details.thinking {
@@ -167,6 +183,7 @@ details.thinking .trace { margin-top: 6px; white-space: pre-wrap; font-style: it
   border-left: 3px solid var(--vscode-textLink-foreground);
   border-radius: 8px; padding: 7px 10px; font-size: 12px;
   background: var(--vscode-editorWidget-background, rgba(128,128,128,.05));
+  min-width: 0; max-width: 100%;
 }
 .tool.ok { border-left-color: var(--vscode-testing-iconPassed, #3fb950); }
 .tool.fail { border-left-color: var(--vscode-testing-iconFailed, #f85149); }
@@ -204,6 +221,7 @@ details.thinking .trace { margin-top: 6px; white-space: pre-wrap; font-style: it
   border-top: 1px solid var(--vscode-panel-border, rgba(128,128,128,.25));
   padding: 8px max(12px, env(safe-area-inset-right, 0px)) max(10px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
   background: var(--vscode-sideBar-background, transparent);
+  max-width: 100%;
 }
 .ctxline {
   display: flex; gap: 8px; align-items: center; font-size: 11px; margin-bottom: 6px;
@@ -418,7 +436,7 @@ dialog.pair-dialog input {
 #ctxbarlabel { font-size: 10px; white-space: nowrap; }
 
 /* follow-up queue chips */
-.queue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; }
+.queue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 0; min-width: 0; max-width: 100%; }
 .queue.hidden { display: none; }
 .queue-paused-label { font-size: 11px; font-weight: 600; color: var(--vscode-descriptionForeground); }
 .queue-chip {
@@ -427,12 +445,13 @@ dialog.pair-dialog input {
   background: var(--vscode-inputValidation-infoBackground, rgba(79,154,249,.12));
   border: 1px solid var(--vscode-inputValidation-infoBorder, #4daafc);
   color: var(--vscode-foreground);
-  max-width: 240px;
+  max-width: 100%;
+  min-width: 0;
 }
 .queue-edit {
   border: none; background: transparent; cursor: pointer; color: inherit;
   padding: 0; font-size: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  max-width: 200px; text-align: left;
+  max-width: min(200px, calc(100% - 48px)); text-align: left; min-width: 0;
 }
 .queue-edit:hover { text-decoration: underline; }
 .queue-x { border: none; background: transparent; cursor: pointer; font-size: 10px; color: inherit; padding: 0 2px; }
@@ -447,6 +466,28 @@ dialog.pair-dialog input {
   border: 1px solid var(--vscode-dropdown-border, rgba(128,128,128,.35));
 }
 .queue-clear:hover { background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,.15)); }
+
+@media (pointer: coarse) {
+  textarea, input, select { font-size: max(16px, 1em); }
+  .history-row .history-actions button,
+  .queue-chip,
+  .queue-edit,
+  .queue-x,
+  .queue-action,
+  .copy,
+  .diffopen,
+  .ctxtoggle,
+  .welcome-signin-btn,
+  .errorcard button,
+  .untrusted-banner button,
+  button.icon {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+  .copy, .diffopen, .ctxtoggle { padding: 6px 10px; }
+  .history-row .history-actions button { padding: 8px 12px; }
+  details.thinking summary, .toolresult summary { min-block-size: 44px; display: flex; align-items: center; }
+}
 
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }

@@ -589,3 +589,36 @@ test('HTML contract: getWebviewHtml, getSettingsHtml, and web/public/index.html 
     h.cleanup();
   }
 });
+
+test('chat.js & chat.css: signed-out welcome Sign In CTA and coarse-pointer 44px / narrow container CSS guards', () => {
+  const dom = loadChatDom();
+  dom.posted.length = 0;
+
+  // Initially unknown auth -> welcome CTA hidden
+  const cta = dom.byId.get('transcript').querySelector('.welcome-signin');
+  assert.ok(cta, 'welcome card must render .welcome-signin container');
+  assert.ok(cta.classList.contains('hidden'), 'welcome Sign In CTA must stay hidden until state.auth === signed-out');
+
+  // state.auth = 'signed-out' reveals Sign In CTA with grok login --device-auth hint
+  dom.win.dispatchMessage({ type: 'state', state: { auth: 'signed-out' } });
+  assert.equal(cta.classList.contains('hidden'), false, 'signed-out state must show welcome Sign In CTA');
+  assert.ok(cta.textContent.includes('grok login --device-auth'));
+
+  const signInBtn = dom.byId.get('transcript').querySelector('.welcome-signin-btn');
+  assert.ok(signInBtn);
+  signInBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'signIn'), 'clicking welcome Sign In CTA must post signIn');
+
+  // state.auth = 'signed-in' hides CTA again
+  dom.win.dispatchMessage({ type: 'state', state: { auth: 'signed-in' } });
+  assert.equal(cta.classList.contains('hidden'), true, 'signed-in state must hide welcome Sign In CTA');
+
+  // Verify chat.css contains container-type: inline-size on .topbar and >=44px coarse-pointer rules
+  const css = fs.readFileSync(path.join(ROOT, 'media/chat.css'), 'utf8');
+  assert.match(css, /\.topbar\s*\{[^}]*container-type:\s*inline-size/s);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*44px/);
+  assert.match(css, /details\.thinking\s+summary,\s*\.toolresult\s+summary\s*\{[^}]*min-block-size:\s*44px/s);
+  assert.match(css, /\.history-row\s+\.history-actions\s+button/);
+  assert.match(css, /\.queue-chip/);
+  assert.match(css, /\.copy/);
+});

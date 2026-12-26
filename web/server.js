@@ -52,6 +52,7 @@ const {
   readHistoryFileById,
   scanHistoryMetadata,
 } = require('../lib/history');
+const { createLiveIpcServer } = require('../lib/live-ipc');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -227,7 +228,7 @@ function defaultStatePathForCwd(homeDir, cwd) {
 }
 
 function redactSecrets(text) {
-  return String(text || '').replace(/([?&]t=)[^&\s]+/gi, '$1[REDACTED]');
+  return String(text || '').replace(/([?&#]t=)[^&\s#]+/gi, '$1[REDACTED]');
 }
 
 function createDefaultLogger() {
@@ -556,8 +557,12 @@ function createWebServer(options) {
   let summarizing = false;
   let activeTurn = null;
   let activeSummaryHandle = null;
+  let activeSummaryToken = 0;
   let activeTurnId = 0;
   let conversationEpoch = 0;
+  let historyQueue = Promise.resolve();
+  const deletedHistoryIds = new Set();
+  let historyMutationGen = 0;
   let eventSeq = 0;
   const eventBuffer = [];
   let sessionStats = null;
@@ -568,6 +573,28 @@ function createWebServer(options) {
   const activeHelperProcs = new Set();
   const sessions = new Map(); // sid -> { sid, csrf, createdAt }
   const authRateHits = new Map(); // ip -> number[] timestamps
+
+  const liveIpc = trustWorkspace
+    ? createLiveIpcServer({
+        mode: 'web',
+        homeDir: HOME,
+        cwd: CWD,
+        trusted: true,
+        logger: log,
+        getState: () => ({
+          mode: 'web',
+          cwd: CWD,
+          busy: Boolean(running || summarizing),
+          trusted: trustWorkspace,
+          epoch: conversationEpoch,
+          state: snapshot(),
+          transcriptTail: session.transcript.slice(-200),
+        }),
+        onSend: (text) => handleMessage({ type: 'send', text }),
+        onStop: () => stopChild(false),
+        onNew: () => handleMessage({ type: 'newChat' }),
+      })
+    : null;
 
   // ---- Web Push setup (optional `web-push` module or injected mock) ----
   const webPush = opts.webPush !== undefined ? opts.webPush : tryRequireWebPush();
@@ -946,6 +973,9 @@ function createWebServer(options) {
   }
 
   function broadcastRaw(message) {
+    if (liveIpc && message && (message.type === 'state' || message.type === 'transcript')) {
+      liveIpc.publish(message);
+    }
     const frame = `data: ${JSON.stringify(message)}\n\n`;
     for (const res of Array.from(clients)) {
       writeSseFrame(res, frame);
@@ -953,6 +983,9 @@ function createWebServer(options) {
   }
 
   function recordAndBroadcast(message) {
+    if (liveIpc && message && (message.type === 'event' || message.type === 'clear')) {
+      liveIpc.publish(message);
+    }
     const seq = ++eventSeq;
     const entry = Object.freeze({ seq, epoch: conversationEpoch, msg: message });
     eventBuffer.push(entry);
@@ -998,31 +1031,44 @@ function createWebServer(options) {
     });
   }
 
+  function enqueueHistoryOp(fn) {
+    const run = historyQueue.then(fn, fn);
+    historyQueue = run.catch((err) => {
+      log.warn(`History operation failed: ${(err && err.message) || String(err)}`);
+    });
+    return run;
+  }
+
   async function syncTrustedDiskHistory() {
     if (!trustWorkspace) return;
-    try {
-      const files = await scanHistoryMetadata({ cwd: CWD, trusted: true, concurrency: 8, logger: log });
-      const byId = new Map(conversations.map((c, i) => [c.id, i]));
-      let changed = false;
-      for (const f of files) {
-        const idx = byId.get(f.id);
-        if (idx === undefined) {
-          conversations.push(historyMetadata(f));
-          byId.set(f.id, conversations.length - 1);
-          changed = true;
-        } else {
-          const cur = conversations[idx];
-          if ((Date.parse(f.updatedAt) || 0) > (Date.parse(cur.updatedAt) || 0)) {
-            conversations[idx] = historyMetadata(f);
-            transcriptCache.delete(f.id);
+    return enqueueHistoryOp(async () => {
+      try {
+        const startGen = historyMutationGen;
+        const files = await scanHistoryMetadata({ cwd: CWD, trusted: true, concurrency: 8, logger: log });
+        const mutatedDuringScan = historyMutationGen !== startGen;
+        const byId = new Map(conversations.map((c, i) => [c.id, i]));
+        let changed = false;
+        for (const f of files) {
+          if (!f || !f.id || deletedHistoryIds.has(f.id)) continue;
+          const idx = byId.get(f.id);
+          if (idx === undefined) {
+            conversations.push(historyMetadata(f));
+            byId.set(f.id, conversations.length - 1);
             changed = true;
+          } else if (!mutatedDuringScan) {
+            const cur = conversations[idx];
+            if ((Date.parse(f.updatedAt) || 0) > (Date.parse(cur.updatedAt) || 0)) {
+              conversations[idx] = historyMetadata(f);
+              transcriptCache.delete(f.id);
+              changed = true;
+            }
           }
         }
+        if (changed) saveState();
+      } catch (err) {
+        log.warn(`Trusted disk history sync failed: ${(err && err.message) || String(err)}`);
       }
-      if (changed) saveState();
-    } catch (err) {
-      log.warn(`Trusted disk history sync failed: ${(err && err.message) || String(err)}`);
-    }
+    });
   }
 
   async function trimHistory() {
@@ -1042,6 +1088,8 @@ function createWebServer(options) {
       if (dropIdx === -1) dropIdx = conversations.length - 1;
       const [removed] = conversations.splice(dropIdx, 1);
       if (removed) {
+        deletedHistoryIds.add(removed.id);
+        historyMutationGen++;
         transcriptCache.delete(removed.id);
         if (trustWorkspace) {
           await deleteHistoryFile({ id: removed.id, cwd: CWD, trusted: true, logger: log });
@@ -1057,37 +1105,41 @@ function createWebServer(options) {
     const capturedConvId = optsSave.targetConvId !== undefined ? optsSave.targetConvId : activeConversationId;
     const snap = sanitizeTranscriptEvents(sourceTranscript);
     if (!snap.length) return;
-    const now = new Date().toISOString();
-    let existingIdx = sid ? conversations.findIndex((c) => c.sessionId === sid) : -1;
-    if (existingIdx < 0 && capturedConvId) {
-      existingIdx = conversations.findIndex((c) => c.id === capturedConvId);
-    }
-    const existing = existingIdx >= 0 ? conversations[existingIdx] : null;
-    const keepFork = existing && typeof existing.title === 'string' && existing.title.endsWith(' (fork)');
-    const entry = {
-      id: existing ? existing.id : crypto.randomUUID(),
-      title: keepFork ? existing.title : titleFromTranscript(snap),
-      preview: summarizeTranscriptForPreview(snap),
-      createdAt: existing ? existing.createdAt : now,
-      updatedAt: now,
-      sessionId: (sid && isSafeSessionId(sid)) ? sid : ((existing && existing.sessionId) || null),
-      pinned: existing ? existing.pinned === true : false,
-      turnCount: snap.filter((e) => e.kind === 'turn_start').length,
-      transcript: snap,
-    };
-    const sameEpoch = expectedEpoch === undefined || conversationEpoch === expectedEpoch;
-    if (sameEpoch) {
-      activeConversationId = entry.id;
-    }
-    transcriptCache.set(entry.id, snap);
-    if (existingIdx >= 0) conversations.splice(existingIdx, 1);
-    conversations.unshift(historyMetadata(entry));
-    await trimHistory();
-    if (trustWorkspace) {
-      await writeHistoryFile({ entry, cwd: CWD, trusted: true, logger: log });
-    }
-    saveState();
-    broadcastRaw({ type: 'history', entries: sortedConversations() });
+    return enqueueHistoryOp(async () => {
+      const now = new Date().toISOString();
+      let existingIdx = sid ? conversations.findIndex((c) => c.sessionId === sid) : -1;
+      if (existingIdx < 0 && capturedConvId) {
+        existingIdx = conversations.findIndex((c) => c.id === capturedConvId);
+      }
+      const existing = existingIdx >= 0 ? conversations[existingIdx] : null;
+      const keepFork = existing && typeof existing.title === 'string' && existing.title.endsWith(' (fork)');
+      const entry = {
+        id: existing ? existing.id : crypto.randomUUID(),
+        title: keepFork ? existing.title : titleFromTranscript(snap),
+        preview: summarizeTranscriptForPreview(snap),
+        createdAt: existing ? existing.createdAt : now,
+        updatedAt: now,
+        sessionId: (sid && isSafeSessionId(sid)) ? sid : ((existing && existing.sessionId) || null),
+        pinned: existing ? existing.pinned === true : false,
+        turnCount: snap.filter((e) => e.kind === 'turn_start').length,
+        transcript: snap,
+      };
+      deletedHistoryIds.delete(entry.id);
+      historyMutationGen++;
+      const sameEpoch = expectedEpoch === undefined || conversationEpoch === expectedEpoch;
+      if (sameEpoch) {
+        activeConversationId = entry.id;
+      }
+      transcriptCache.set(entry.id, snap);
+      if (existingIdx >= 0) conversations.splice(existingIdx, 1);
+      conversations.unshift(historyMetadata(entry));
+      await trimHistory();
+      if (trustWorkspace) {
+        await writeHistoryFile({ entry, cwd: CWD, trusted: true, logger: log });
+      }
+      saveState();
+      broadcastRaw({ type: 'history', entries: sortedConversations() });
+    });
   }
 
   async function resolveHistoryEntry(id) {
@@ -1109,7 +1161,7 @@ function createWebServer(options) {
 
   async function loadHistoryEntry(id, optsLoad) {
     const entry = await resolveHistoryEntry(id);
-    if (!entry) return;
+    if (!entry || deletedHistoryIds.has(entry.id)) return;
     conversationEpoch++;
     cancelActiveSummary();
     stopChild(true);
@@ -1127,7 +1179,9 @@ function createWebServer(options) {
     }
     saveState();
     const curId = `${serverBootId}:${conversationEpoch}:${eventSeq}`;
-    const stateFrame = `id: ${curId}\ndata: ${JSON.stringify({ type: 'state', state: snapshot() })}\n\n`;
+    const stateObj = snapshot();
+    if (liveIpc) liveIpc.publish({ type: 'state', state: stateObj });
+    const stateFrame = `id: ${curId}\ndata: ${JSON.stringify({ type: 'state', state: stateObj })}\n\n`;
     for (const res of Array.from(clients)) writeSseFrame(res, stateFrame);
     broadcastRaw({ type: 'transcript', entries: session.transcript });
   }
@@ -1135,46 +1189,70 @@ function createWebServer(options) {
   async function deleteHistoryEntry(id) {
     const sid = String(id || '');
     if (!SAFE_ID_RE.test(sid)) return;
-    transcriptCache.delete(sid);
-    conversations = conversations.filter((c) => c.id !== sid);
-    if (activeConversationId === sid) activeConversationId = null;
-    if (trustWorkspace) {
-      await deleteHistoryFile({ id: sid, cwd: CWD, trusted: true, logger: log });
-    }
-    saveState();
-    broadcastRaw({ type: 'history', entries: sortedConversations() });
+    return enqueueHistoryOp(async () => {
+      deletedHistoryIds.add(sid);
+      historyMutationGen++;
+      transcriptCache.delete(sid);
+      conversations = conversations.filter((c) => c.id !== sid);
+      if (activeConversationId === sid) activeConversationId = null;
+      if (trustWorkspace) {
+        await deleteHistoryFile({ id: sid, cwd: CWD, trusted: true, logger: log });
+      }
+      saveState();
+      broadcastRaw({ type: 'history', entries: sortedConversations() });
+    });
   }
 
   async function clearAllHistory() {
-    for (const c of conversations) {
-      if (trustWorkspace) {
-        await deleteHistoryFile({ id: c.id, cwd: CWD, trusted: true, logger: log });
+    return enqueueHistoryOp(async () => {
+      for (const c of conversations) {
+        deletedHistoryIds.add(c.id);
+        if (trustWorkspace) {
+          await deleteHistoryFile({ id: c.id, cwd: CWD, trusted: true, logger: log });
+        }
       }
-    }
-    conversations = [];
-    transcriptCache.clear();
-    activeConversationId = null;
-    saveState();
-    broadcastRaw({ type: 'history', entries: [] });
+      if (trustWorkspace) {
+        try {
+          const onDisk = await scanHistoryMetadata({ cwd: CWD, trusted: true, concurrency: 8, logger: log });
+          for (const f of onDisk) {
+            if (f && f.id) {
+              deletedHistoryIds.add(f.id);
+              await deleteHistoryFile({ id: f.id, cwd: CWD, trusted: true, logger: log });
+            }
+          }
+        } catch (_) { /* best-effort */ }
+      }
+      historyMutationGen++;
+      conversations = [];
+      transcriptCache.clear();
+      activeConversationId = null;
+      saveState();
+      broadcastRaw({ type: 'history', entries: [] });
+    });
   }
 
   async function togglePinHistory(id) {
     const sid = String(id || '');
-    const meta = conversations.find((c) => c.id === sid);
-    if (!meta) return;
-    meta.pinned = !meta.pinned;
-    if (trustWorkspace) {
-      const full = await resolveHistoryEntry(sid);
-      if (full) {
-        full.pinned = meta.pinned;
-        await writeHistoryFile({ entry: full, cwd: CWD, trusted: true, logger: log });
+    if (!SAFE_ID_RE.test(sid)) return;
+    return enqueueHistoryOp(async () => {
+      const meta = conversations.find((c) => c.id === sid);
+      if (!meta) return;
+      meta.pinned = !meta.pinned;
+      historyMutationGen++;
+      if (trustWorkspace) {
+        const full = await resolveHistoryEntry(sid);
+        if (full) {
+          full.pinned = meta.pinned;
+          await writeHistoryFile({ entry: full, cwd: CWD, trusted: true, logger: log });
+        }
       }
-    }
-    saveState();
-    broadcastRaw({ type: 'history', entries: sortedConversations() });
+      saveState();
+      broadcastRaw({ type: 'history', entries: sortedConversations() });
+    });
   }
 
-  async function generateSummary(digest) {
+  async function generateSummary(digest, expectedToken) {
+    if (expectedToken !== undefined && activeSummaryToken !== expectedToken) return null;
     const prompt = [
       'You are continuing an AI coding-assistant conversation. Summarize the conversation below so that work can continue seamlessly in a fresh session.',
       'Include: the user\u2019s goal, key decisions made, files created or modified (with paths), important code details, the current state of the work, and the next steps.',
@@ -1193,9 +1271,19 @@ function createWebServer(options) {
       timeoutMs: 180000,
       stdinText: prompt,
       activeSet: activeHelperProcs,
-      onSpawn: (h) => { myHandle = h; activeSummaryHandle = h; },
+      onSpawn: (h) => {
+        if (expectedToken !== undefined && activeSummaryToken !== expectedToken) {
+          try { h.cancel(); } catch (_) { /* ignore */ }
+          return;
+        }
+        myHandle = h;
+        activeSummaryHandle = h;
+      },
     });
     if (activeSummaryHandle === myHandle) activeSummaryHandle = null;
+    if (expectedToken !== undefined && activeSummaryToken !== expectedToken) {
+      return null;
+    }
     const text = (res.out || '').trim();
     if (!res.ok || !text) {
       log.warn(`Web summary call failed (code=${res.code}, signal=${res.signal}, timedOut=${Boolean(res.timedOut)})`);
@@ -1205,6 +1293,8 @@ function createWebServer(options) {
   }
 
   function cancelActiveSummary() {
+    activeSummaryToken++;
+    summarizing = false;
     if (activeSummaryHandle) {
       const h = activeSummaryHandle;
       activeSummaryHandle = null;
@@ -1227,18 +1317,19 @@ function createWebServer(options) {
     }
     const startEpoch = conversationEpoch;
     const startTurnId = activeTurnId;
+    const summaryToken = ++activeSummaryToken;
     const digest = buildTranscriptDigest(session.transcript);
     notice('Compacting — summarizing the conversation with grok (uses your subscription)…');
     summarizing = true;
     broadcastRaw({ type: 'state', state: snapshot() });
     let summary = null;
     try {
-      summary = await generateSummary(digest);
+      summary = await generateSummary(digest, summaryToken);
     } finally {
-      summarizing = false;
+      if (activeSummaryToken === summaryToken) summarizing = false;
     }
-    if (conversationEpoch !== startEpoch || activeTurnId !== startTurnId || running) {
-      broadcastRaw({ type: 'state', state: snapshot() });
+    if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeTurnId !== startTurnId || running) {
+      if (activeSummaryToken === summaryToken) broadcastRaw({ type: 'state', state: snapshot() });
       return;
     }
     if (!summary) {
@@ -1261,47 +1352,55 @@ function createWebServer(options) {
       notice('A summary is already in progress. Stop or wait before forking.');
       return;
     }
-    const entry = await resolveHistoryEntry(id);
-    if (!entry) return;
-    const now = new Date().toISOString();
-    const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
-    const snap = sanitizeTranscriptEvents(entry.transcript || []);
-    const forked = {
-      id: crypto.randomUUID(),
-      title: `${baseTitle} (fork)`,
-      preview: entry.preview || summarizeTranscriptForPreview(snap),
-      createdAt: now,
-      updatedAt: now,
-      sessionId: null,
-      pinned: false,
-      turnCount: snap.filter((e) => e.kind === 'turn_start').length,
-      transcript: snap,
-    };
-    activeConversationId = forked.id;
-    transcriptCache.set(forked.id, snap);
-    conversations.unshift(historyMetadata(forked));
-    await trimHistory();
-    if (trustWorkspace) {
-      await writeHistoryFile({ entry: forked, cwd: CWD, trusted: true, logger: log });
-    }
-    saveState();
+    let forked = null;
+    let snap = null;
+    await enqueueHistoryOp(async () => {
+      const entry = await resolveHistoryEntry(id);
+      if (!entry || deletedHistoryIds.has(entry.id)) return;
+      const now = new Date().toISOString();
+      const baseTitle = (entry.title || 'Untitled').replace(/ \(fork\)$/, '');
+      snap = sanitizeTranscriptEvents(entry.transcript || []);
+      forked = {
+        id: crypto.randomUUID(),
+        title: `${baseTitle} (fork)`,
+        preview: entry.preview || summarizeTranscriptForPreview(snap),
+        createdAt: now,
+        updatedAt: now,
+        sessionId: null,
+        pinned: false,
+        turnCount: snap.filter((e) => e.kind === 'turn_start').length,
+        transcript: snap,
+      };
+      deletedHistoryIds.delete(forked.id);
+      historyMutationGen++;
+      activeConversationId = forked.id;
+      transcriptCache.set(forked.id, snap);
+      conversations.unshift(historyMetadata(forked));
+      await trimHistory();
+      if (trustWorkspace) {
+        await writeHistoryFile({ entry: forked, cwd: CWD, trusted: true, logger: log });
+      }
+      saveState();
+    });
+    if (!forked) return;
     await loadHistoryEntry(forked.id, { resetContextBar: true });
     broadcastRaw({ type: 'history', entries: sortedConversations() });
 
     const forkId = forked.id;
     const startEpoch = conversationEpoch;
     const startTurnId = activeTurnId;
+    const summaryToken = ++activeSummaryToken;
     notice('Fork created — summarizing the source conversation with grok to seed the new session…');
     summarizing = true;
     broadcastRaw({ type: 'state', state: snapshot() });
     let summary = null;
     try {
-      summary = await generateSummary(buildTranscriptDigest(snap));
+      summary = await generateSummary(buildTranscriptDigest(snap), summaryToken);
     } finally {
-      summarizing = false;
+      if (activeSummaryToken === summaryToken) summarizing = false;
     }
-    if (conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
-      broadcastRaw({ type: 'state', state: snapshot() });
+    if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
+      if (activeSummaryToken === summaryToken) broadcastRaw({ type: 'state', state: snapshot() });
       return;
     }
     if (summary) {
@@ -1371,7 +1470,7 @@ function createWebServer(options) {
   }
 
   function stopChild(detach) {
-    const hadSummary = Boolean(activeSummaryHandle);
+    const hadSummary = summarizing || Boolean(activeSummaryHandle);
     cancelActiveSummary();
     const handle = activeTurn;
     if (detach) {
@@ -2441,10 +2540,24 @@ function createWebServer(options) {
     clients.clear();
 
     const closePromise = new Promise((resolve) => {
-      try {
-        server.close(() => resolve());
-      } catch (_) {
+      let settled = false;
+      let closeTimer = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
         resolve();
+      };
+      closeTimer = setTimeout(() => {
+        try { if (typeof server.closeAllConnections === 'function') server.closeAllConnections(); } catch (_) { /* ignore */ }
+        done();
+      }, 500);
+      if (closeTimer && typeof closeTimer.unref === 'function') closeTimer.unref();
+      try {
+        server.close(() => done());
+        if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+      } catch (_) {
+        done();
       }
     });
 
@@ -2457,9 +2570,10 @@ function createWebServer(options) {
       proc.once('close', resolve);
     })));
 
+    const liveStopPromise = liveIpc ? liveIpc.stop().catch(() => {}) : Promise.resolve();
     let drainTimer = null;
     shutdownPromise = Promise.race([
-      Promise.allSettled([closePromise, drainProcs, saveQueue]),
+      Promise.allSettled([closePromise, liveStopPromise, drainProcs, historyQueue, saveQueue]),
       new Promise((resolve) => {
         drainTimer = setTimeout(resolve, 2600);
         if (drainTimer && typeof drainTimer.unref === 'function') drainTimer.unref();
@@ -2488,7 +2602,16 @@ function createWebServer(options) {
         server.listen(p, BIND, () => {
           server.removeListener('error', onError);
           boundPort = server.address().port;
-          resolve(boundPort);
+          if (!liveIpc) {
+            resolve(boundPort);
+            return;
+          }
+          liveIpc.start()
+            .then(() => resolve(boundPort))
+            .catch((err) => {
+              log.warn(`Live IPC server failed to start: ${(err && err.message) || String(err)}`);
+              resolve(boundPort);
+            });
         });
       }
       tryListen(startPort, retries);
@@ -2513,6 +2636,7 @@ function createWebServer(options) {
     getStateFile: () => STATE_FILE,
     getPushSubscriptions: () => pushSubscriptions.slice(),
     getEventSeq: () => eventSeq,
+    getLiveIpc: () => liveIpc,
   };
 }
 
@@ -2555,11 +2679,13 @@ if (require.main === module) {
 
   app.start(cliOpts.port, 10).then((actualPort) => {
     const displayHost = cliOpts.bind === '::1' ? '[::1]' : cliOpts.bind;
-    const url = `http://${displayHost}:${actualPort}/?t=${app.token}`;
+    const url = `http://${displayHost}:${actualPort}/#t=${app.token}`;
     console.log('Grok Build web GUI');
     console.log('  cwd:  ' + cliOpts.cwd);
     console.log('  bind: ' + cliOpts.bind + ':' + actualPort);
-    console.log('  open: ' + url);
+    if (!cliOpts.hasExplicitToken) {
+      console.log('  open: ' + url);
+    }
     try {
       writeFileAtomicSync(urlFile, url + '\n', 0o600);
     } catch (_) { /* ignore */ }

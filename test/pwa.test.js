@@ -637,10 +637,41 @@ test('pwa/parity: web /history, /compact, /export + GET /api/export/:id, /skills
   }
 });
 
-test('pwa/bridge.js: cookie-persistence probe, Simple Browser sessionStorage fallback, ?t= strip, cold 401 pairing, private delivery, and ?after= reconnect', async () => {
+test('pwa/bridge.js: cookie-persistence probe, Simple Browser sessionStorage fallback, #t= & legacy ?t= strip, cold 401 pairing, private delivery, and ?after= reconnect', async () => {
   const bridgeSrc = fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8');
 
-  // Scenario A: Normal browser/PWA (cookie persists) -> drops token, strips ?t=, sends X-Grok-CSRF, tracks lastEventId -> ?after=
+  // Scenario A0: Fragment #t= pairing is preferred over legacy ?t= and both are stripped immediately!
+  const fragReplacedUrls = [];
+  const fragAuthTokens = [];
+  const fragEsUrls = [];
+  const sandboxFrag = {
+    location: { search: '?action=new&t=legacy-query-tok', pathname: '/', hash: '#t=frag-preferred-token-9999&keep=1' },
+    history: { replaceState: (_s, _t, u) => fragReplacedUrls.push(u) },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    URLSearchParams,
+    EventSource: class { constructor(u) { fragEsUrls.push(u); } close() {} },
+    document: { cookie: 'grok_csrf=c-frag', getElementById: () => null, addEventListener() {} },
+    fetch: async (url, init) => {
+      if (url === '/api/auth') {
+        fragAuthTokens.push(JSON.parse(init.body).token);
+        return { ok: true, status: 200, json: async () => ({ ok: true, csrfToken: 'c-frag' }) };
+      }
+      if (url === '/api/auth/session') return { ok: true, status: 200, json: async () => ({ ok: true, mode: 'cookie', csrfToken: 'c-frag' }) };
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+    window: { addEventListener() {}, open() {} },
+    setTimeout,
+    clearTimeout,
+  };
+  vm.runInNewContext(bridgeSrc, sandboxFrag, { filename: 'web/public/bridge.js' });
+  sandboxFrag.window.acquireVsCodeApi();
+  assert.equal(fragReplacedUrls[0], '/?action=new#keep=1', '#t= and ?t= must both be stripped immediately while preserving other params/hash');
+  await waitFor(() => fragEsUrls.length === 1);
+  assert.equal(fragAuthTokens[0], 'frag-preferred-token-9999', '#t= fragment token must take precedence over legacy ?t=');
+  assert.equal(fragEsUrls[0], '/api/events', 'cookie-mode EventSource must not leak token');
+
+  // Scenario A: Normal browser/PWA (cookie persists, legacy ?t= fallback) -> drops token, strips ?t=, sends X-Grok-CSRF, tracks lastEventId -> ?after=
   const replacedUrls = [];
   const sessionStore = new Map();
   const fetchCalls = [];
@@ -919,5 +950,72 @@ test('pwa/integration: paired PWA launch avoids 403/pairDialog, re-pair removes 
     await app.shutdown();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('pwa/cli: web/server.js startup prints #t= fragment URL only for auto-generated token, suppresses explicit --token from stdout, writes 0600 ~/.grok/gui-web-url, and cleans up on SIGTERM', async () => {
+  const { spawn } = require('node:child_process');
+
+  // 1. Auto-generated token -> prints `  open: http://.../#t=<token>` and writes 0600 urlFile
+  {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-auto-home-'));
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-auto-cwd-'));
+    const urlFile = path.join(tmpHome, '.grok', 'gui-web-url');
+    const child = spawn(
+      process.execPath,
+      [path.join(ROOT, 'web/server.js'), '--cwd', tmpCwd, '--port', '0'],
+      { env: Object.assign({}, process.env, { HOME: tmpHome, PATH: '' }), stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    try {
+      await waitFor(() => stdout.includes('  open: http://') && fs.existsSync(urlFile), 5000);
+      assert.ok(stdout.includes('/#t='), 'startup stdout must emit #t= fragment URL for auto-generated token');
+      assert.ok(!stdout.includes('/?t='), 'startup stdout must not emit ?t= query URL');
+      const fileContent = fs.readFileSync(urlFile, 'utf8').trim();
+      assert.match(fileContent, /^http:\/\/127\.0\.0\.1:\d+\/#t=[0-9a-f]+$/);
+      assert.ok(stdout.includes(fileContent));
+      assert.equal(fs.statSync(urlFile).mode & 0o777, 0o600);
+    } finally {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exited;
+      assert.equal(fs.existsSync(urlFile), false, 'gui-web-url should be unlinked on SIGTERM');
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Explicit --token -> suppresses `open:` URL and token from stdout while still writing 0600 urlFile
+  {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-frag-home-'));
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-cli-frag-cwd-'));
+    const urlFile = path.join(tmpHome, '.grok', 'gui-web-url');
+    const token = 'cli-fragment-secret-token-9999';
+    const child = spawn(
+      process.execPath,
+      [path.join(ROOT, 'web/server.js'), '--cwd', tmpCwd, '--port', '0', '--token', token],
+      { env: Object.assign({}, process.env, { HOME: tmpHome, PATH: '' }), stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stdout = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (d) => { stdout += d; });
+    try {
+      await waitFor(() => stdout.includes('  bind: 127.0.0.1:') && fs.existsSync(urlFile), 5000);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(stdout.includes(token), false, 'startup stdout must not log explicit --token secret');
+      assert.equal(stdout.includes('open:'), false, 'startup stdout must omit open: URL when --token is explicit');
+      const fileContent = fs.readFileSync(urlFile, 'utf8').trim();
+      assert.match(fileContent, new RegExp(`^http://127\\.0\\.0\\.1:\\d+/#t=${token}$`));
+      assert.equal(fs.statSync(urlFile).mode & 0o777, 0o600);
+    } finally {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGTERM');
+      await exited;
+      assert.equal(fs.existsSync(urlFile), false, 'gui-web-url should be unlinked on SIGTERM');
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
+    }
   }
 });

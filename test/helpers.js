@@ -71,6 +71,7 @@ function loadExtensionHarness(opts = {}) {
   }, opts.config || {});
   const workspaceOverrides = Object.assign({}, opts.workspaceOverrides || {});
   const remoteConfig = Object.assign({}, opts.remoteConfig || {});
+  const defaultConfig = opts.defaultConfig || null;
   const configUpdates = [];
   const createdPanels = [];
   const createdTerminals = [];
@@ -105,7 +106,7 @@ function loadExtensionHarness(opts = {}) {
         },
         inspect: (key) => ({
           key: `grokBuild.${key}`,
-          defaultValue: configValues[key],
+          defaultValue: defaultConfig && key in defaultConfig ? defaultConfig[key] : configValues[key],
           globalValue: configValues[key],
           globalRemoteValue: key in remoteConfig ? remoteConfig[key] : undefined,
           workspaceValue: key in workspaceOverrides ? workspaceOverrides[key] : undefined,
@@ -168,9 +169,11 @@ function loadExtensionHarness(opts = {}) {
           name: o && o.name,
           shellPath: o && o.shellPath,
           shellArgs: o && o.shellArgs,
+          env: o && o.env,
+          exitStatus: undefined,
           sent: [],
-          shown: false,
-          show() { this.shown = true; },
+          shown: 0,
+          show() { this.shown++; },
           sendText(s) { this.sent.push(s); },
         };
         createdTerminals.push(t);
@@ -199,6 +202,7 @@ function loadExtensionHarness(opts = {}) {
       },
     },
     env: {
+      remoteName: opts.remoteName || undefined,
       openExternal: async () => true,
       clipboard: {
         readText: async () => clipboardText,
@@ -327,6 +331,10 @@ function loadExtensionHarness(opts = {}) {
     triggerGrantTrust: () => {
       vscodeStub.workspace.isTrusted = true;
       trustGrantListeners.forEach((fn) => fn());
+    },
+    triggerTerminalClose: (term) => {
+      if (term) term.exitStatus = { code: 0 };
+      terminalCloseListeners.forEach((fn) => fn(term));
     },
     mountChatView,
     openSettingsPanel,

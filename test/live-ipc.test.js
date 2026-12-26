@@ -1,0 +1,542 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const { ROOT, waitFor, makeFakeProc, loadExtensionHarness } = require('./helpers');
+const liveIpc = require(path.join(ROOT, 'lib/live-ipc.js'));
+const { createWebServer } = require(path.join(ROOT, 'web/server.js'));
+
+function httpReq(port, opts) {
+  return new Promise((resolve, reject) => {
+    const headers = Object.assign({ Host: `127.0.0.1:${port}` }, opts.headers || {});
+    if (opts.body !== undefined && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-length')) {
+      headers['Content-Length'] = String(Buffer.byteLength(opts.body, 'utf8'));
+    }
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: opts.method || 'GET',
+      path: opts.path || '/api/live/state',
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', reject);
+    if (opts.body !== undefined) req.write(opts.body);
+    req.end();
+  });
+}
+
+function connectLiveSse(port, token, pathWithQuery, extraHeaders) {
+  return new Promise((resolve, reject) => {
+    const frames = [];
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'GET',
+      path: pathWithQuery || '/api/live/events',
+      headers: Object.assign({
+        Host: `127.0.0.1:${port}`,
+        Authorization: `Bearer ${token}`,
+      }, extraHeaders || {}),
+    }, (res) => {
+      let buf = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const raw = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let id = null;
+          let data = null;
+          for (const line of raw.split('\n')) {
+            if (line.startsWith('id: ')) id = line.slice(4).trim();
+            else if (line.startsWith('data: ')) {
+              try { data = JSON.parse(line.slice(6)); } catch (_) { /* ignore */ }
+            }
+          }
+          if (data) frames.push({ id, data });
+        }
+      });
+      resolve({ status: res.statusCode, headers: res.headers, frames, close: () => req.destroy() });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('live-ipc: enforces Host, Origin, Bearer/X-Grok-Token auth, discovery 0700/0600, dead-PID pruning, and PID ownership unlink', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-cwd-'));
+  const liveDir = path.join(tmpHome, '.grok', 'gui-live');
+  fs.mkdirSync(liveDir, { recursive: true, mode: 0o700 });
+
+  // Seed a dead-PID discovery file AND an alive-PID sibling file
+  const deadFile = path.join(liveDir, 'deadbeef00000000-99999999.json');
+  fs.writeFileSync(deadFile, JSON.stringify({ pid: 99999999, port: 1234, token: 'x'.repeat(64), cwd: tmpCwd }));
+  const aliveSiblingFile = path.join(liveDir, `alive00000000000-${process.pid}.json`);
+  fs.writeFileSync(aliveSiblingFile, JSON.stringify({ pid: process.pid, port: 4321, token: 'y'.repeat(64), cwd: tmpCwd }));
+
+  let busy = false;
+  let trusted = true;
+  const ipc = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    isTrusted: () => trusted,
+    getState: () => ({
+      mode: 'vscode',
+      cwd: tmpCwd,
+      busy,
+      trusted,
+      epoch: 0,
+      state: { busy, auth: 'signed-in', conversationEpoch: 0 },
+      transcriptTail: [{ kind: 'turn_start', prompt: 'hi' }],
+    }),
+  });
+
+  const port = await ipc.start();
+  try {
+    assert.ok(port > 0);
+    const discPath = ipc.getDiscoveryFile();
+    assert.ok(discPath && fs.existsSync(discPath));
+    const expectedHash = crypto.createHash('sha256').update(path.resolve(tmpCwd)).digest('hex').slice(0, 16);
+    assert.equal(path.basename(discPath), `${expectedHash}-${process.pid}.json`);
+    assert.equal(fs.statSync(liveDir).mode & 0o777, 0o700, '~/.grok/gui-live must be 0700');
+    assert.equal(fs.statSync(discPath).mode & 0o777, 0o600, 'discovery file must be 0600');
+
+    const disc = JSON.parse(fs.readFileSync(discPath, 'utf8'));
+    assert.equal(disc.pid, process.pid);
+    assert.equal(disc.port, port);
+    assert.equal(disc.token, ipc.token);
+    assert.equal(disc.cwd, path.resolve(tmpCwd));
+    assert.equal(disc.mode, 'vscode');
+    assert.ok(disc.startedAt);
+
+    // Dead PID pruned, alive sibling preserved
+    assert.equal(fs.existsSync(deadFile), false, 'dead-PID discovery file must be pruned on startup');
+    assert.equal(fs.existsSync(aliveSiblingFile), true, 'alive-PID sibling file must be preserved');
+
+    // 1. Non-loopback Host -> 403
+    const badHost = await httpReq(port, { headers: { Host: 'evil.example:80', Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(badHost.status, 403);
+
+    // 2. Non-loopback Origin -> 403; loopback Origin -> 200
+    const badOrigin = await httpReq(port, { headers: { Origin: 'https://evil.example', Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(badOrigin.status, 403);
+    const okOrigin = await httpReq(port, { headers: { Origin: 'http://localhost:3000', Authorization: `Bearer ${ipc.token}` } });
+    assert.equal(okOrigin.status, 200);
+
+    // 3. Missing / invalid token -> 401; Bearer & X-Grok-Token -> 200
+    const noTok = await httpReq(port, {});
+    assert.equal(noTok.status, 401);
+    const badTok = await httpReq(port, { headers: { Authorization: 'Bearer wrong-token' } });
+    assert.equal(badTok.status, 401);
+    const xTok = await httpReq(port, { headers: { 'X-Grok-Token': ipc.token } });
+    assert.equal(xTok.status, 200);
+    assert.equal(JSON.parse(xTok.body).mode, 'vscode');
+
+    // 4. Ownership check before unlink: if another PID overwrote the path, stop() MUST NOT unlink it
+    const otherOwnerPayload = JSON.stringify({ pid: process.pid + 1, port: 9999, token: 'other', cwd: tmpCwd });
+    fs.writeFileSync(discPath, otherOwnerPayload, { mode: 0o600 });
+    await ipc.stop();
+    assert.equal(fs.existsSync(discPath), true, 'stop() must not unlink discovery file owned by another PID');
+  } finally {
+    await ipc.stop();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('live-ipc: extension.js trusted vs untrusted lifecycle, SSE ring buffer (?after=/Last-Event-ID), send/409/slash-400/stop/new', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext-live-ws-'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext-live-home-'));
+  const liveDir = path.join(tmpHome, '.grok', 'gui-live');
+
+  // 1. Untrusted workspace does NOT create discovery file until trust is granted
+  const h = loadExtensionHarness({ isTrusted: false, tmpDir, tmpHome });
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.ext._internal.getLiveIpc(), null, 'untrusted workspace must not start live IPC');
+    assert.equal(fs.existsSync(liveDir), false);
+
+    h.triggerGrantTrust();
+    const ipc = await waitFor(() => h.ext._internal.getLiveIpc());
+    await waitFor(() => ipc.getPort() > 0 && ipc.getDiscoveryFile() && fs.existsSync(ipc.getDiscoveryFile()));
+    const port = ipc.getPort();
+    const tok = ipc.token;
+
+    // 2. Connect SSE client
+    const sse = await connectLiveSse(port, tok);
+    try {
+      await waitFor(() => sse.frames.some((f) => f.data.type === 'transcript'));
+      const cursor0 = sse.frames[0].id;
+
+      // 3. UI-only slash commands rejected with 400 and clear message over headless IPC
+      for (const badCmd of ['/settings', '/config', '/login', '/history', '/export', '/md']) {
+        const res = await httpReq(port, {
+          method: 'POST',
+          path: '/api/live/send',
+          headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: badCmd }),
+        });
+        assert.equal(res.status, 400, `${badCmd} should return 400 over headless IPC`);
+        assert.match(JSON.parse(res.body).error, /interactive UI/i);
+      }
+
+      // 4. POST /api/live/send starts turn, streams events, and rejects concurrent send with 409
+      const sendRes = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Hello from mobile hub' }),
+      });
+      assert.equal(sendRes.status, 200);
+
+      const busyRes = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Concurrent send' }),
+      });
+      assert.equal(busyRes.status, 409, 'concurrent /api/live/send while running must return 409');
+
+      const turn = await waitFor(() => h.spawned.find((s) => s.args.includes('-p')));
+      turn.proc.stdout.emit('data', JSON.stringify({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } }) + '\n');
+      turn.proc.stdout.emit('data', JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Live answer' } } }) + '\n');
+      turn.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'live-sid-1', result: 'Live answer' }) + '\n');
+      turn.proc.exitCode = 0;
+      turn.proc.emit('close', 0, null);
+
+      await waitFor(() => sse.frames.some((f) => f.data.type === 'event' && f.data.event.kind === 'turn_end'));
+
+      // 5. Reconnect with Last-Event-ID / ?after= replays missed events from ring buffer
+      const sseCatchUp = await connectLiveSse(port, tok, `/api/live/events?after=${encodeURIComponent(cursor0)}`);
+      try {
+        await waitFor(() => sseCatchUp.frames.some((f) => f.data.type === 'event' && f.data.event.kind === 'turn_end'));
+        assert.ok(sseCatchUp.frames.some((f) => f.data.type === 'event' && f.data.event.kind === 'text_delta' && f.data.event.text === 'Live answer'));
+      } finally {
+        sseCatchUp.close();
+      }
+
+      // 6. GET /api/live/state reflects updated transcriptTail & busy=false
+      const stateRes = await httpReq(port, {
+        path: '/api/live/state',
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(stateRes.status, 200);
+      const stateJson = JSON.parse(stateRes.body);
+      assert.equal(stateJson.busy, false);
+      assert.ok(stateJson.transcriptTail.some((e) => e.kind === 'text_delta' && e.text === 'Live answer'));
+
+      // 7. Start /compact (summarizing=true) -> 409 on send, then POST /api/live/stop cancels active summary!
+      await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '/compact' }),
+      });
+      const sumProc = await waitFor(() => h.spawned.find((s) => s.args.includes('--max-turns')));
+      const sumBusyRes = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'While summarizing' }),
+      });
+      assert.equal(sumBusyRes.status, 409, 'concurrent /api/live/send while summarizing must return 409');
+
+      const stopRes = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/stop',
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(stopRes.status, 200);
+      assert.ok(sumProc.proc.killSigs.includes('SIGTERM'), 'POST /api/live/stop must cancel active summary process');
+      sumProc.proc.exitCode = null;
+      sumProc.proc.signalCode = 'SIGTERM';
+      sumProc.proc.emit('close', null, 'SIGTERM');
+      await waitFor(() => JSON.parse((fs.readFileSync(ipc.getDiscoveryFile(), 'utf8'))).pid === process.pid);
+      await waitFor(async () => {
+        const r = await httpReq(port, { path: '/api/live/state', headers: { Authorization: `Bearer ${tok}` } });
+        return JSON.parse(r.body).busy === false;
+      });
+
+      // 8. POST /api/live/new clears transcript & emits clear frame
+      const newRes = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/new',
+        headers: { Authorization: `Bearer ${tok}` },
+      });
+      assert.equal(newRes.status, 200);
+      await waitFor(() => sse.frames.some((f) => f.data.type === 'clear'));
+
+      // 9. Untrusted workspace rejects POST /api/live/send with 403
+      h.vscodeStub.workspace.isTrusted = false;
+      const untrustedSend = await httpReq(port, {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Blocked' }),
+      });
+      assert.equal(untrustedSend.status, 403);
+    } finally {
+      sse.close();
+    }
+
+    // 10. deactivate() unlinks owned discovery file cleanly
+    const discFile = ipc.getDiscoveryFile();
+    await h.ext.deactivate();
+    assert.equal(fs.existsSync(discFile), false, 'deactivate() must remove discovery file');
+  } finally {
+    h.cleanup();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('live-ipc: POST /api/live/new awaits onNew, synchronous summary cancel prevents 409/clobber on immediate send, keep-alive stop is fast, and POSIX UID check rejects foreign owner', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-race-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-live-race-cwd-'));
+
+  // 1. Unit test: POST /api/live/new awaits async onNew() before 200 OK, and keep-alive agent does not stall stop()
+  const order = [];
+  let ipc1 = null;
+  ipc1 = liveIpc.createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    trusted: true,
+    getState: () => ({ mode: 'vscode', cwd: tmpCwd, busy: false, trusted: true, epoch: 0, state: {}, transcriptTail: [] }),
+    onNew: async () => {
+      await new Promise((r) => setTimeout(r, 40));
+      order.push('onNew:clear');
+      ipc1.publish({ type: 'clear' });
+    },
+    onSend: async (text) => {
+      order.push(`onSend:${text}`);
+    },
+  });
+  const port1 = await ipc1.start();
+  const keepAliveAgent = new http.Agent({ keepAlive: true });
+  try {
+    const resNew = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port: port1,
+        agent: keepAliveAgent,
+        method: 'POST',
+        path: '/api/live/new',
+        headers: { Host: `127.0.0.1:${port1}`, Authorization: `Bearer ${ipc1.token}` },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    assert.equal(resNew.status, 200);
+    const resSend = await httpReq(port1, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${ipc1.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'after-new' }),
+    });
+    assert.equal(resSend.status, 200);
+    assert.deepEqual(order, ['onNew:clear', 'onSend:after-new'], 'onNew clear must complete before 200 OK and subsequent onSend');
+
+    const t0 = Date.now();
+    await ipc1.stop();
+    const stopElapsed = Date.now() - t0;
+    assert.ok(stopElapsed < 400, `ipc.stop() with idle keep-alive socket must finish quickly (took ${stopElapsed}ms)`);
+  } finally {
+    keepAliveAgent.destroy();
+    await ipc1.stop();
+  }
+
+  // 2. POSIX UID mismatch check in ensureSafeDirSync / unlinkOwnedDiscoveryFile
+  if (typeof process.getuid === 'function') {
+    const origGetUid = process.getuid;
+    const fakeUid = origGetUid() + 1;
+    process.getuid = () => fakeUid;
+    try {
+      const ipcUid = liveIpc.createLiveIpcServer({
+        mode: 'vscode',
+        homeDir: tmpHome,
+        cwd: tmpCwd,
+        trusted: true,
+        getState: () => ({}),
+      });
+      // liveDir was created by origGetUid(), so start() should catch UID mismatch and not write a discovery file
+      await ipcUid.start();
+      assert.equal(ipcUid.getDiscoveryFile(), null, 'ensureSafeDirSync must reject directory owned by different UID');
+      await ipcUid.stop();
+    } finally {
+      process.getuid = origGetUid;
+    }
+  }
+
+  // 3. Extension harness: cancelled /compact clears summarizing synchronously so immediate POST /api/live/send gets 200 (not 409) even before old summary exits
+  const tmpExtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext-sum-ws-'));
+  const tmpExtHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ext-sum-home-'));
+  const h = loadExtensionHarness({ isTrusted: true, tmpDir: tmpExtDir, tmpHome: tmpExtHome });
+  try {
+    const ipc = await waitFor(() => h.ext._internal.getLiveIpc());
+    await waitFor(() => ipc.getPort() > 0);
+    const port = ipc.getPort();
+    const tok = ipc.token;
+
+    // Complete turn 1 so /compact has content
+    await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'First turn' }),
+    });
+    const t1 = await waitFor(() => h.spawned.find((s) => s.args.includes('-p')));
+    t1.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's-sum-1', result: 'ok' }) + '\n');
+    t1.proc.exitCode = 0;
+    t1.proc.emit('close', 0, null);
+    await waitFor(async () => {
+      const r = await httpReq(port, { path: '/api/live/state', headers: { Authorization: `Bearer ${tok}` } });
+      return JSON.parse(r.body).busy === false;
+    });
+
+    // Start /compact, then stop it WITHOUT closing sumProc yet
+    await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: '/compact' }),
+    });
+    const sumProc = await waitFor(() => h.spawned.find((s) => s.args.includes('--max-turns')));
+    const stopRes = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/stop',
+      headers: { Authorization: `Bearer ${tok}` },
+    });
+    assert.equal(stopRes.status, 200);
+
+    // Immediately verify busy is false and immediate POST /api/live/send returns 200 (not 409) BEFORE sumProc exits
+    const stateAfterStop = JSON.parse((await httpReq(port, { path: '/api/live/state', headers: { Authorization: `Bearer ${tok}` } })).body);
+    assert.equal(stateAfterStop.busy, false, 'cancelActiveSummary must clear summarizing synchronously');
+    assert.equal(stateAfterStop.state.summarizing, false);
+
+    const immediateSend = await httpReq(port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${tok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Immediate follow-up' }),
+    });
+    assert.equal(immediateSend.status, 200, 'immediate /api/live/send after /api/live/stop must not return 409');
+
+    // Now sumProc exits asynchronously with stale output -> must NOT clear running or set compactSeed
+    sumProc.proc.stdout.emit('data', 'STALE CANCELLED SUMMARY');
+    sumProc.proc.exitCode = 0;
+    sumProc.proc.emit('close', 0, null);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const stateWhileRunning = JSON.parse((await httpReq(port, { path: '/api/live/state', headers: { Authorization: `Bearer ${tok}` } })).body);
+    assert.equal(stateWhileRunning.busy, true, 'late cancelled summary exit must not clear new turn busy state');
+    assert.equal(stateWhileRunning.state.hasCompactSeed, false, 'late cancelled summary exit must not set compactSeed');
+
+    const t2 = h.spawned.filter((s) => s.args.includes('streaming-messages-json'))[1];
+    t2.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 's-sum-1', result: 'done' }) + '\n');
+    t2.proc.exitCode = 0;
+    t2.proc.emit('close', 0, null);
+  } finally {
+    await h.ext.deactivate();
+    h.cleanup();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+    fs.rmSync(tmpExtDir, { recursive: true, force: true });
+    fs.rmSync(tmpExtHome, { recursive: true, force: true });
+  }
+});
+
+test('live-ipc: web/server.js enables live IPC only with --trust-workspace and cleans up on shutdown', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web-live-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web-live-cwd-'));
+
+  // 1. Without trustWorkspace -> no live IPC
+  const untrustedWeb = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'web-no-live-token-1234',
+    trustWorkspace: false,
+    spawn: () => makeFakeProc(),
+  });
+  await untrustedWeb.start(0, 0);
+  try {
+    assert.equal(untrustedWeb.getLiveIpc(), null);
+    assert.equal(fs.existsSync(path.join(tmpHome, '.grok', 'gui-live')), false);
+  } finally {
+    await untrustedWeb.shutdown();
+  }
+
+  // 2. With trustWorkspace -> writes discovery file with mode: "web", serves live state/send/stop/new, and removes file on shutdown
+  const spawned = [];
+  const trustedWeb = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'web-live-ipc-token-1234',
+    trustWorkspace: true,
+    spawn: (bin, args) => {
+      const p = makeFakeProc();
+      spawned.push({ bin, args, proc: p });
+      return p;
+    },
+  });
+  await trustedWeb.start(0, 0);
+  const ipc = trustedWeb.getLiveIpc();
+  assert.ok(ipc && ipc.getPort() > 0);
+  const discFile = ipc.getDiscoveryFile();
+  try {
+    assert.ok(discFile && fs.existsSync(discFile));
+    const disc = JSON.parse(fs.readFileSync(discFile, 'utf8'));
+    assert.equal(disc.mode, 'web');
+    assert.equal(disc.cwd, path.resolve(tmpCwd));
+
+    const stRes = await httpReq(disc.port, {
+      path: '/api/live/state',
+      headers: { Authorization: `Bearer ${disc.token}` },
+    });
+    assert.equal(stRes.status, 200);
+    assert.equal(JSON.parse(stRes.body).mode, 'web');
+
+    const sendRes = await httpReq(disc.port, {
+      method: 'POST',
+      path: '/api/live/send',
+      headers: { Authorization: `Bearer ${disc.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: 'Run from web live IPC' }),
+    });
+    assert.equal(sendRes.status, 200);
+    const turn = await waitFor(() => spawned.find((s) => s.args.includes('-p')));
+    const stopRes = await httpReq(disc.port, {
+      method: 'POST',
+      path: '/api/live/stop',
+      headers: { Authorization: `Bearer ${disc.token}` },
+    });
+    assert.equal(stopRes.status, 200);
+    assert.ok(turn.proc.killSigs.includes('SIGTERM'));
+    turn.proc.exitCode = null;
+    turn.proc.signalCode = 'SIGTERM';
+    turn.proc.emit('close', null, 'SIGTERM');
+  } finally {
+    await trustedWeb.shutdown();
+    assert.equal(fs.existsSync(discFile), false, 'web shutdown() must remove live IPC discovery file');
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});

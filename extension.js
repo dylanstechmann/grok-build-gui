@@ -14,6 +14,7 @@ const {
   expandHome,
   resolveBinary: resolveBinaryPath,
   buildChildEnv,
+  terminalEnv,
   isSafeCliValue,
   isSafeSessionId,
   parseModelsOutput,
@@ -37,6 +38,9 @@ const {
   buildTurnArgs,
   spawnTurnProcess,
 } = require('./lib/session');
+const {
+  createLiveIpcServer,
+} = require('./lib/live-ipc');
 const {
   HISTORY_DIR,
   MAX_TRANSCRIPT,
@@ -110,6 +114,7 @@ let activeTurn = null;
 let running = false;
 let summarizing = false;
 let activeSummaryHandle = null;
+let activeSummaryToken = 0;
 let activeTurnId = 0;
 let conversationEpoch = 0;
 let loadHistorySeq = 0;
@@ -140,6 +145,7 @@ let statusItem = null;
 let logger = null;
 let extensionUri = null;
 let ctx = null;
+let liveIpc = null;
 let suppressConfigRefresh = 0;
 let persistTimer = null;
 
@@ -177,17 +183,29 @@ function isWorkspaceTrusted() {
   return vscode.workspace.isTrusted !== false;
 }
 
+function isRemoteHost() {
+  return Boolean(vscode.env && vscode.env.remoteName);
+}
+
 /**
  * Reads a setting safely: for security-sensitive keys (`executablePath`, `extraArgs`,
  * `permissionMode`, `autoIncludeActiveFile`), ignores workspace/folder overrides via
  * `inspect()` so an untrusted repository cannot hijack CLI execution.
+ * For machine-scoped settings (`executablePath`, `extraArgs`) in Remote/Container hosts,
+ * never falls back to local host `globalValue` when `globalRemoteValue` is unset.
  */
 function getSetting(key, fallback) {
   const conf = cfg();
   if (RESTRICTED_SETTINGS.has(key) && typeof conf.inspect === 'function') {
     const info = conf.inspect(key);
     if (info) {
-      if (MACHINE_SETTINGS.has(key) && info.globalRemoteValue !== undefined) return info.globalRemoteValue;
+      if (MACHINE_SETTINGS.has(key)) {
+        if (info.globalRemoteValue !== undefined) return info.globalRemoteValue;
+        if (isRemoteHost()) {
+          if (info.defaultValue !== undefined) return info.defaultValue;
+          return fallback;
+        }
+      }
       if (info.globalValue !== undefined) return info.globalValue;
       if (info.globalRemoteValue !== undefined) return info.globalRemoteValue;
       if (info.globalLocalValue !== undefined) return info.globalLocalValue;
@@ -813,6 +831,8 @@ async function updateSessionStatsFromCli(sessionId) {
 // ---- conversation helpers: summary (cancellable) & export ----
 
 function cancelActiveSummary() {
+  activeSummaryToken++;
+  summarizing = false;
   if (activeSummaryHandle) {
     const h = activeSummaryHandle;
     activeSummaryHandle = null;
@@ -820,8 +840,9 @@ function cancelActiveSummary() {
   }
 }
 
-async function generateConversationSummary(digest) {
+async function generateConversationSummary(digest, expectedToken) {
   if (!isWorkspaceTrusted()) return null;
+  if (expectedToken !== undefined && activeSummaryToken !== expectedToken) return null;
   const prompt = [
     'You are continuing an AI coding-assistant conversation. Summarize the conversation below so that work can continue seamlessly in a fresh session.',
     'Include: the user\u2019s goal, key decisions made, files created or modified (with paths), important code details, the current state of the work, and the next steps.',
@@ -838,11 +859,18 @@ async function generateConversationSummary(digest) {
   let myHandle = null;
   const res = await runCli(args, 180000, prompt, {
     onSpawn: (h) => {
+      if (expectedToken !== undefined && activeSummaryToken !== expectedToken) {
+        try { h.cancel(); } catch (_) { /* ignore */ }
+        return;
+      }
       myHandle = h;
       activeSummaryHandle = h;
     },
   });
   if (activeSummaryHandle === myHandle) activeSummaryHandle = null;
+  if (expectedToken !== undefined && activeSummaryToken !== expectedToken) {
+    return null;
+  }
   const text = (res.out || '').trim();
   if (!res.ok || !text) {
     // Redact res.out — never log model output or user code to LogOutputChannel.
@@ -882,7 +910,7 @@ async function exportConversationMarkdown(id) {
   vscode.window.showInformationMessage(`Exported conversation to ${file}`);
 }
 
-async function handleSlashCommand(text) {
+async function handleSlashCommand(text, opts) {
   if (typeof text !== 'string' || !text.startsWith('/')) return false;
   const parts = text.trim().split(/\s+/);
   const cmd = parts[0].toLowerCase();
@@ -1022,40 +1050,50 @@ async function handleSlashCommand(text) {
       }
       const startEpoch = conversationEpoch;
       const startTurnId = activeTurnId;
+      const summaryToken = ++activeSummaryToken;
       const digest = buildTranscriptDigest(transcript);
       postChat({ type: 'event', event: { kind: 'addNotice', text: 'Compacting — summarizing the conversation with grok (uses your subscription)…' } });
-      let summary = null;
       summarizing = true;
       refreshUi();
-      try {
-        summary = await generateConversationSummary(digest);
-      } finally {
-        summarizing = false;
-      }
-      if (conversationEpoch !== startEpoch || activeTurnId !== startTurnId || running) {
+      const compactTask = (async () => {
+        let summary = null;
+        try {
+          summary = await generateConversationSummary(digest, summaryToken);
+        } finally {
+          if (activeSummaryToken === summaryToken) summarizing = false;
+        }
+        if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeTurnId !== startTurnId || running) {
+          if (activeSummaryToken === summaryToken) refreshUi();
+          logInfo('Discarding /compact result because the conversation, summary, or turn changed during summarization.');
+          return;
+        }
+        if (!summary) {
+          refreshUi();
+          postChat({ type: 'event', event: { kind: 'addNotice', text: 'Compaction failed — the summary call did not succeed. Keeping the current session.' } });
+          return;
+        }
+        compactSeed = summary;
+        lastSessionId = null;
+        if (sessionStats) {
+          sessionStats = {
+            ...sessionStats,
+            sessionId: null,
+            lastContextTokens: 0,
+            contextUsedPercent: null,
+          };
+          if (ctx) await ctx.workspaceState.update(STATS_KEY, sessionStats);
+        }
+        if (ctx) await ctx.workspaceState.update(SESSION_KEY, null);
         refreshUi();
-        logInfo('Discarding /compact result because the conversation or turn changed during summarization.');
-        break;
+        postChat({ type: 'event', event: { kind: 'addNotice', text: `Compacted (${summary.length} chars). The next message starts a fresh session seeded with the summary.` } });
+      })();
+      if (opts && opts.backgroundCompact) {
+        compactTask.catch((err) => {
+          logWarn(`Background /compact failed: ${(err && err.message) || String(err)}`);
+        });
+      } else {
+        await compactTask;
       }
-      if (!summary) {
-        refreshUi();
-        postChat({ type: 'event', event: { kind: 'addNotice', text: 'Compaction failed — the summary call did not succeed. Keeping the current session.' } });
-        break;
-      }
-      compactSeed = summary;
-      lastSessionId = null;
-      if (sessionStats) {
-        sessionStats = {
-          ...sessionStats,
-          sessionId: null,
-          lastContextTokens: 0,
-          contextUsedPercent: null,
-        };
-        if (ctx) await ctx.workspaceState.update(STATS_KEY, sessionStats);
-      }
-      if (ctx) await ctx.workspaceState.update(SESSION_KEY, null);
-      refreshUi();
-      postChat({ type: 'event', event: { kind: 'addNotice', text: `Compacted (${summary.length} chars). The next message starts a fresh session seeded with the summary.` } });
       break;
     }
     case 'handleModel': {
@@ -1182,18 +1220,19 @@ async function forkConversation(id) {
   const forkId = forked.id;
   const startEpoch = conversationEpoch;
   const startTurnId = activeTurnId;
+  const summaryToken = ++activeSummaryToken;
   postChat({ type: 'event', event: { kind: 'addNotice', text: 'Fork created — summarizing the source conversation with grok to seed the new session…' } });
   summarizing = true;
   refreshUi();
   let summary = null;
   try {
-    summary = await generateConversationSummary(buildTranscriptDigest(snap));
+    summary = await generateConversationSummary(buildTranscriptDigest(snap), summaryToken);
   } finally {
-    summarizing = false;
+    if (activeSummaryToken === summaryToken) summarizing = false;
   }
-  if (conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
-    refreshUi();
-    logInfo('Discarding fork summary because the user switched conversations or started a turn.');
+  if (activeSummaryToken !== summaryToken || conversationEpoch !== startEpoch || activeConversationId !== forkId || activeTurnId !== startTurnId || running) {
+    if (activeSummaryToken === summaryToken) refreshUi();
+    logInfo('Discarding fork summary because the user switched conversations, cancelled, or started a turn.');
     return;
   }
   if (summary) {
@@ -1401,6 +1440,9 @@ function pushTranscript(entry) {
 }
 
 function post(message, target) {
+  if (!target && liveIpc && message && message.type === 'state') {
+    liveIpc.publish(message);
+  }
   if (target) {
     try { target.postMessage(message); } catch (_) { /* webview gone */ }
     return;
@@ -1414,6 +1456,9 @@ function post(message, target) {
 }
 
 function postChat(message, target) {
+  if (!target && liveIpc && message && (message.type === 'event' || message.type === 'transcript' || message.type === 'clear')) {
+    liveIpc.publish(message);
+  }
   if (target) {
     try { target.postMessage(message); } catch (_) { /* webview gone */ }
     return;
@@ -1804,7 +1849,7 @@ async function applySettingsBatch(entries, source) {
   }
 }
 
-async function handleWebviewMessage(msg, source, kind) {
+async function handleWebviewMessage(msg, source, kind, opts) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
     case 'ready':
@@ -1820,7 +1865,7 @@ async function handleWebviewMessage(msg, source, kind) {
       }
       break;
     case 'send':
-      if (await handleSlashCommand(msg.text)) break;
+      if (await handleSlashCommand(msg.text, opts)) break;
       await runTurn(msg.text);
       break;
     case 'stop':
@@ -1980,7 +2025,7 @@ async function handleWebviewMessage(msg, source, kind) {
 }
 
 function stopChild(detach) {
-  const hadSummary = Boolean(activeSummaryHandle);
+  const hadSummary = summarizing || Boolean(activeSummaryHandle);
   cancelActiveSummary();
   const handle = activeTurn;
   if (detach) {
@@ -2315,11 +2360,33 @@ function startSignIn() {
     vscode.window.showWarningMessage('Trust this workspace before launching the Grok sign-in terminal.');
     return;
   }
-  const term = vscode.window.createTerminal({
-    name: 'Grok sign-in',
-    shellPath: resolveBinary(),
-    shellArgs: ['login', '--device-auth'],
-  });
+  if (signInTerminal && signInTerminal.exitStatus === undefined) {
+    signInTerminal.show();
+    return;
+  }
+  const bin = resolveBinary();
+  const env = terminalEnv(os.homedir(), process.env);
+  const termOpts = process.platform === 'win32'
+    ? {
+        name: 'Grok sign-in',
+        shellPath: bin,
+        shellArgs: ['login', '--device-auth'],
+        env,
+      }
+    : {
+        name: 'Grok sign-in',
+        shellPath: 'sh',
+        shellArgs: [
+          '-c',
+          '"$@"; ec=$?; if [ "$ec" -ne 0 ]; then printf "\\n[grok exited with code %s — press Enter to close] " "$ec"; IFS= read -r _; fi; exit "$ec"',
+          'grok-signin',
+          bin,
+          'login',
+          '--device-auth',
+        ],
+        env,
+      };
+  const term = vscode.window.createTerminal(termOpts);
   signInTerminal = term;
   term.show();
   vscode.window.showInformationMessage('Approve the device code in the terminal, then close it (or click Refresh status in Settings → Auth).');
@@ -2483,9 +2550,37 @@ function loadStoredConversations(context) {
   ingest(legacy, true);
 }
 
+function startLiveIpcIfTrusted() {
+  if (!isWorkspaceTrusted() || liveIpc) return;
+  const instance = createLiveIpcServer({
+    mode: 'vscode',
+    homeDir: () => os.homedir(),
+    cwd: () => workspaceCwd(),
+    isTrusted: () => isWorkspaceTrusted(),
+    logger: extLogger,
+    getState: () => ({
+      mode: 'vscode',
+      cwd: workspaceCwd(),
+      busy: Boolean(running || summarizing),
+      trusted: isWorkspaceTrusted(),
+      epoch: conversationEpoch,
+      state: currentState(),
+      transcriptTail: transcript.slice(-200),
+    }),
+    onSend: (text) => handleWebviewMessage({ type: 'send', text }, undefined, undefined, { backgroundCompact: true }),
+    onStop: () => stopChild(false),
+    onNew: () => handleWebviewMessage({ type: 'newChat' }),
+  });
+  liveIpc = instance;
+  instance.start().catch((err) => {
+    logWarn(`Live IPC server failed to start: ${(err && err.message) || String(err)}`);
+  });
+}
+
 function activate(context) {
   ctx = context;
   extensionUri = context.extensionUri;
+  liveIpc = null;
   historyMerged = false;
   historyMergePromise = null;
   historyRequested = false;
@@ -2651,6 +2746,7 @@ function activate(context) {
   if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
     disposables.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
       logInfo('Workspace trust granted — initializing CLI info, skills, and durable history.');
+      startLiveIpcIfTrusted();
       registerSkills().catch((err) => logWarn(`Skill discovery on trust failed: ${(err && err.message) || String(err)}`));
       if (historyRequested || chatSurfaces.size > 0 || settingsSurfaces.size > 0 || hasPendingLegacyKey) {
         ensureDurableHistoryMerged().catch((err) => logWarn(`History merge on trust failed: ${(err && err.message) || String(err)}`));
@@ -2664,6 +2760,7 @@ function activate(context) {
 
   updateStatusBar();
   if (isWorkspaceTrusted()) {
+    startLiveIpcIfTrusted();
     registerSkills().catch((err) => logWarn(`Startup skill discovery failed: ${(err && err.message) || String(err)}`));
     // Defer durable history directory scan until first chat/history access (no eager startup scan).
     refreshCliInfo().catch((err) => logWarn(`Startup CLI check failed: ${(err && err.message) || String(err)}`));
@@ -2674,6 +2771,11 @@ function activate(context) {
 
 function deactivate() {
   const pendingFlushes = [];
+  if (liveIpc) {
+    const ipc = liveIpc;
+    liveIpc = null;
+    pendingFlushes.push(ipc.stop().catch(() => {}));
+  }
   if (persistTimer) {
     clearTimeout(persistTimer);
     persistTimer = null;
@@ -2691,6 +2793,7 @@ function deactivate() {
   activeHelperProcs.clear();
 
   // Reset module globals cleanly.
+  activeSummaryToken++;
   summarizing = false;
   running = false;
   activeTurn = null;
@@ -2736,5 +2839,6 @@ module.exports = {
     isSecretFilePath,
     getWebviewHtml,
     getSettingsHtml,
+    getLiveIpc: () => liveIpc,
   },
 };

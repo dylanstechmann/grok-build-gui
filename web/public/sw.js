@@ -41,7 +41,7 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/')) return;
   if (!PRECACHE_URLS.includes(url.pathname)) return;
 
-  // Key cache strictly by pathname (never persist `?t=` token URLs in Cache Storage)
+  // Key cache strictly by pathname (never persist `#t=`/`?t=` token URLs in Cache Storage)
   // so shortcuts like `/?action=new` also resolve cleanly offline via `'/'`.
   const cacheKey = url.pathname;
   event.respondWith(

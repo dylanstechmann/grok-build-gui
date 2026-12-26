@@ -296,7 +296,7 @@ test('web/public/bridge.js: passes noopener,noreferrer on window.open, surfaces 
   }
 
   const sandbox = {
-    location: { search: '?t=tok123' },
+    location: { search: '', hash: '#t=tok123' },
     URLSearchParams,
     EventSource: FakeEventSource,
     MessageEvent: FakeMessageEvent,
@@ -443,6 +443,174 @@ test('web/server.js: restores sessionStats on restart, clears stale --resume, ha
     assert.equal(app.snapshot().auth, 'signed-out', 'exit-0 result.ok=false must not fake signed-in');
   } finally {
     app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('web/server.js: historyQueue + deletedHistoryIds prevent refreshCliInfo resurrection, summary cancel clears summarizing synchronously, and keep-alive shutdown is fast', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web4-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web4-cwd-'));
+  const histDir = path.join(tmpCwd, '.grok-build-history');
+  fs.mkdirSync(histDir, { recursive: true });
+  const nowIso = new Date().toISOString();
+  fs.writeFileSync(path.join(histDir, 'conv-keep.json'), JSON.stringify({
+    id: 'conv-keep',
+    title: 'Keep me',
+    preview: 'keep',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    turnCount: 1,
+    transcript: [{ kind: 'turn_start', prompt: 'Keep' }],
+  }));
+  fs.writeFileSync(path.join(histDir, 'conv-del.json'), JSON.stringify({
+    id: 'conv-del',
+    title: 'Delete me',
+    preview: 'del',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    turnCount: 1,
+    transcript: [{ kind: 'turn_start', prompt: 'Delete' }],
+  }));
+
+  const spawned = [];
+  let releaseModels = null;
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    trustWorkspace: true,
+    token: 'tok-web4-12345678',
+    spawn: (bin, args) => {
+      const p = makeFakeProc();
+      spawned.push({ bin, args, proc: p });
+      if (args[0] === 'models') {
+        releaseModels = () => {
+          p.stdout.emit('data', 'Logged in\n* grok-4.7\n');
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        };
+      }
+      return p;
+    },
+  });
+  const port = await app.start(0, 0);
+  const liveIpc = app.getLiveIpc();
+  const keepAliveAgent = new http.Agent({ keepAlive: true });
+  try {
+    // 1. Load initial history, start refreshCliInfo(), delete conv-del while refresh is in-flight, and verify no resurrection
+    const sse = await connectSse(port, app.token);
+    try {
+      await httpReq(port, {
+        method: 'POST',
+        path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'listHistory' }),
+      });
+      await waitFor(() => sse.events.some((e) => e.type === 'history' && e.entries.length === 2));
+
+      const refreshP = app.refreshCliInfo();
+      await waitFor(() => typeof releaseModels === 'function');
+
+      await httpReq(port, {
+        method: 'POST',
+        path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'deleteHistory', id: 'conv-del' }),
+      });
+      releaseModels();
+      await refreshP;
+
+      await httpReq(port, {
+        method: 'POST',
+        path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'listHistory' }),
+      });
+      await waitFor(() => {
+        const histEvents = sse.events.filter((e) => e.type === 'history');
+        return histEvents.length >= 2 && histEvents[histEvents.length - 1].entries.length === 1;
+      });
+      const latestHist = sse.events.filter((e) => e.type === 'history').pop().entries;
+      assert.deepEqual(latestHist.map((e) => e.id), ['conv-keep'], 'deleted history entry must not be resurrected by refreshCliInfo');
+      assert.equal(fs.existsSync(path.join(histDir, 'conv-del.json')), false);
+
+      // 2. Synchronous summary cancellation in web/server.js prevents 409 on immediate /api/live/send
+      await httpReq(port, {
+        method: 'POST',
+        path: `/api/message?t=${app.token}`,
+        headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'send', text: 'Seed turn' }),
+      });
+      const seedTurn = await waitFor(() => spawned.find((s) => s.args.includes('-p') && s.args.includes('streaming-messages-json')));
+      seedTurn.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'w4-sid', result: 'ok' }) + '\n');
+      seedTurn.proc.exitCode = 0;
+      seedTurn.proc.emit('close', 0, null);
+      await waitFor(() => app.snapshot().busy === false);
+
+      app.handleMessage({ type: 'send', text: '/compact' });
+      const sumProc = await waitFor(() => spawned.find((s) => s.args.includes('--max-turns')));
+      assert.equal(app.snapshot().summarizing, true);
+
+      // Cancel via live IPC /api/live/stop before sumProc closes
+      const stopRes = await httpReq(liveIpc.getPort(), {
+        method: 'POST',
+        path: '/api/live/stop',
+        headers: { Host: `127.0.0.1:${liveIpc.getPort()}`, Authorization: `Bearer ${liveIpc.token}` },
+      });
+      assert.equal(stopRes.status, 200);
+      assert.equal(app.snapshot().summarizing, false, 'web/server.js cancelActiveSummary must clear summarizing synchronously');
+
+      const sendAfterStop = await httpReq(liveIpc.getPort(), {
+        method: 'POST',
+        path: '/api/live/send',
+        headers: {
+          Host: `127.0.0.1:${liveIpc.getPort()}`,
+          Authorization: `Bearer ${liveIpc.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ text: 'Turn after cancelled web compact' }),
+      });
+      assert.equal(sendAfterStop.status, 200, 'immediate /api/live/send after /api/live/stop must not return 409');
+
+      // Late close of cancelled summary must not set compactSeed or clobber running turn
+      sumProc.proc.stdout.emit('data', 'STALE WEB SUMMARY');
+      sumProc.proc.exitCode = 0;
+      sumProc.proc.emit('close', 0, null);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(app.snapshot().hasCompactSeed, false);
+      assert.equal(app.snapshot().busy, true);
+
+      const t2 = spawned.filter((s) => s.args.includes('streaming-messages-json'))[1];
+      t2.proc.stdout.emit('data', JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: 'w4-sid', result: 'done' }) + '\n');
+      t2.proc.exitCode = 0;
+      t2.proc.emit('close', 0, null);
+    } finally {
+      sse.close();
+    }
+
+    // 3. Keep-alive HTTP socket must not stall shutdown()
+    await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        agent: keepAliveAgent,
+        method: 'GET',
+        path: '/api/health',
+        headers: { Host: `127.0.0.1:${port}` },
+      }, (res) => {
+        res.resume();
+        res.on('end', resolve);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    const t0 = Date.now();
+    await app.shutdown();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 450, `web/server shutdown with idle keep-alive socket must complete quickly (took ${elapsed}ms)`);
+  } finally {
+    keepAliveAgent.destroy();
+    await app.shutdown();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   }

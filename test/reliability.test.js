@@ -609,12 +609,31 @@ test('reliability: updateSettings suppresses refresh storm, useTerminalContext v
     assert.ok(!prefillMsg.text.includes('HEAD_OLD_LINES'), 'must truncate head, not tail');
     assert.equal(h.getClipboard(), 'USER_ORIGINAL_CLIPBOARD');
 
-    // 4. startSignIn passes resolved binary via shellPath + shellArgs (no interactive shell sendText)
+    // 4. startSignIn passes resolved binary safely via sh -c "$@" (no interactive sendText), sets UTF-8 env, and deduplicates open terminal
     await h.vscodeStub.commands.executeCommand('grokBuild.signIn');
     assert.equal(h.createdTerminals.length, 1);
-    assert.equal(h.createdTerminals[0].shellPath, '/opt/my tools/grok');
-    assert.deepEqual(h.createdTerminals[0].shellArgs, ['login', '--device-auth']);
-    assert.equal(h.createdTerminals[0].sent.length, 0);
+    const term0 = h.createdTerminals[0];
+    if (process.platform === 'win32') {
+      assert.equal(term0.shellPath, '/opt/my tools/grok');
+      assert.deepEqual(term0.shellArgs, ['login', '--device-auth']);
+    } else {
+      assert.equal(term0.shellPath, 'sh');
+      assert.equal(term0.shellArgs[0], '-c');
+      assert.ok(term0.shellArgs[1].includes('"$@"') && term0.shellArgs[1].includes('read'), 'must keep terminal open on non-zero exit');
+      assert.deepEqual(term0.shellArgs.slice(3), ['/opt/my tools/grok', 'login', '--device-auth']);
+    }
+    assert.ok(term0.env && /UTF-8/i.test(term0.env.LANG || ''), 'startSignIn must pass UTF-8 terminalEnv');
+    assert.equal(term0.sent.length, 0);
+
+    // Calling signIn again while terminal is open shows existing terminal without spawning a duplicate
+    await h.vscodeStub.commands.executeCommand('grokBuild.signIn');
+    assert.equal(h.createdTerminals.length, 1, 'duplicate signIn call must reuse open Sign In terminal');
+    assert.equal(term0.shown, 2);
+
+    // Closing terminal allows a fresh Sign In terminal next time
+    h.triggerTerminalClose(term0);
+    await h.vscodeStub.commands.executeCommand('grokBuild.signIn');
+    assert.equal(h.createdTerminals.length, 2, 'closed signIn terminal must allow reopening');
 
     // 5. ENOENT includes attempted binary path
     view.msgs.length = 0;
@@ -1480,5 +1499,96 @@ test('reliability: v0.8.0 deep edge cases — refreshCliInfo coalescing + authEp
   } finally {
     h.cleanup();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cli & container parity: buildChildEnv/terminalEnv strip relative PATH and normalize C/POSIX/unset locale; getSetting gates MACHINE_SETTINGS on isRemoteHost()', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-env-home-'));
+  try {
+    // 1. POSIX PATH stripping (., .., ./rel, rel/path, empty) + locale normalization
+    const linuxEnv = cli.buildChildEnv(tmpHome, {
+      PATH: `.:..:./bin:rel/dir::/usr/local/bin:/usr/bin`,
+      LANG: 'C',
+      LC_ALL: 'POSIX',
+      LC_CTYPE: '',
+    }, 'linux');
+    assert.equal(
+      linuxEnv.PATH,
+      `${path.join(tmpHome, '.local', 'bin')}${path.delimiter}${path.join(tmpHome, '.grok', 'bin')}${path.delimiter}/usr/local/bin${path.delimiter}/usr/bin`
+    );
+    assert.equal(linuxEnv.LANG, 'C.UTF-8');
+    assert.equal(linuxEnv.LC_ALL, 'C.UTF-8');
+    assert.equal(linuxEnv.LC_CTYPE, 'C.UTF-8');
+    assert.equal(linuxEnv.NO_COLOR, '1');
+    assert.equal(linuxEnv.TERM, 'dumb');
+
+    // 2. Darwin normalizes unset/C/POSIX to en_US.UTF-8; existing UTF-8 locale is preserved
+    const darwinEnv = cli.buildChildEnv(tmpHome, { PATH: '/usr/bin' }, 'darwin');
+    assert.equal(darwinEnv.LANG, 'en_US.UTF-8');
+    assert.equal(darwinEnv.LC_CTYPE, 'en_US.UTF-8');
+
+    const preservedLocale = cli.buildChildEnv(tmpHome, { PATH: '/usr/bin', LANG: 'ja_JP.UTF-8' }, 'linux');
+    assert.equal(preservedLocale.LANG, 'ja_JP.UTF-8');
+    assert.equal(preservedLocale.LC_ALL, undefined);
+
+    // 3. terminalEnv normalizes PATH + UTF-8 without NO_COLOR / TERM=dumb
+    const termEnv = cli.terminalEnv(tmpHome, { PATH: '.:/usr/bin', LANG: 'POSIX' }, 'linux');
+    assert.equal(termEnv.LANG, 'C.UTF-8');
+    assert.equal(termEnv.PATH, `${path.join(tmpHome, '.local', 'bin')}${path.delimiter}${path.join(tmpHome, '.grok', 'bin')}${path.delimiter}/usr/bin`);
+    assert.equal(termEnv.NO_COLOR, undefined);
+    assert.equal(termEnv.TERM, undefined);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 4. Remote Dev Container parity: local host globalValue must NOT leak into Remote host when globalRemoteValue is unset!
+  const hRemote = loadExtensionHarness({
+    remoteName: 'dev-container',
+    config: {
+      executablePath: '/Users/local/.local/bin/grok',
+      extraArgs: ['--local-only'],
+      defaultModel: 'grok-4.7',
+    },
+    defaultConfig: {
+      executablePath: '',
+      extraArgs: [],
+      defaultModel: '',
+    },
+  });
+  try {
+    const view = hRemote.mountChatView();
+    await view.send({ type: 'ready' });
+    const st = view.msgs.find((m) => m.type === 'state').state;
+    assert.equal(st.executablePath, '', 'local host executablePath globalValue must not leak into remote host');
+    assert.deepEqual(st.extraArgs, [], 'local host extraArgs globalValue must not leak into remote host');
+    assert.equal(st.configuredModel, 'grok-4.7', 'non-machine settings still sync across remote hosts');
+  } finally {
+    hRemote.cleanup();
+  }
+
+  // 5. Remote host WITH globalRemoteValue set uses globalRemoteValue
+  const hRemoteOverride = loadExtensionHarness({
+    remoteName: 'dev-container',
+    config: {
+      executablePath: '/Users/local/.local/bin/grok',
+      extraArgs: ['--local-only'],
+    },
+    remoteConfig: {
+      executablePath: '/home/vscode/.local/bin/grok',
+      extraArgs: ['--container-only'],
+    },
+    defaultConfig: {
+      executablePath: '',
+      extraArgs: [],
+    },
+  });
+  try {
+    const view = hRemoteOverride.mountChatView();
+    await view.send({ type: 'ready' });
+    const st = view.msgs.find((m) => m.type === 'state').state;
+    assert.equal(st.executablePath, '/home/vscode/.local/bin/grok');
+    assert.deepEqual(st.extraArgs, ['--container-only']);
+  } finally {
+    hRemoteOverride.cleanup();
   }
 });

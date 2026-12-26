@@ -109,16 +109,63 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+function updateWelcomeAuthCta(root) {
+  const container = root || transcriptEl;
+  if (!container || typeof container.querySelector !== 'function') return;
+  const box = container.querySelector('.welcome-signin');
+  if (!box) return;
+  box.classList.toggle('hidden', state.auth !== 'signed-out');
+}
+
 function showWelcome() {
-  transcriptEl.innerHTML = `
-    <div class="welcome">
-      <h2>Grok Build</h2>
-      <p>Chatting as your grok.com subscription. Each turn runs the local <code>grok</code> CLI in this workspace.</p>
-      <div class="keys">
-        <div><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>Esc</kbd> stop · <kbd>/</kbd> commands (↑↓ · Tab completes)</div>
-        <div>Tools mode runs commands and edits; switch to <b>plan</b> for read-only questions.</div>
-      </div>
-    </div>`;
+  transcriptEl.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'welcome';
+
+  const h2 = document.createElement('h2');
+  h2.textContent = 'Grok Build';
+
+  const p = document.createElement('p');
+  p.innerHTML = 'Chatting as your grok.com subscription. Each turn runs the local <code>grok</code> CLI in this workspace.';
+
+  const signInBox = document.createElement('div');
+  signInBox.className = 'welcome-signin';
+  signInBox.classList.toggle('hidden', state.auth !== 'signed-out');
+  signInBox.setAttribute('role', 'region');
+  signInBox.setAttribute('aria-label', 'Sign in required');
+
+  const signInMsg = document.createElement('p');
+  signInMsg.className = 'welcome-signin-msg';
+  signInMsg.textContent = 'Not signed in to Grok CLI. Sign in to start chatting.';
+
+  const signInActions = document.createElement('div');
+  signInActions.className = 'welcome-signin-actions';
+
+  const signInBtn = document.createElement('button');
+  signInBtn.id = 'welcomeSignInBtn';
+  signInBtn.type = 'button';
+  signInBtn.className = 'welcome-signin-btn';
+  signInBtn.textContent = 'Sign in with Grok';
+  signInBtn.addEventListener('click', () => post({ type: 'signIn' }));
+
+  const signInHint = document.createElement('span');
+  signInHint.className = 'welcome-signin-hint muted';
+  const signInPrefix = document.createElement('span');
+  signInPrefix.textContent = 'Container / CLI: ';
+  const signInCode = document.createElement('code');
+  signInCode.textContent = 'grok login --device-auth';
+  signInHint.append(signInPrefix, signInCode);
+
+  signInActions.append(signInBtn, signInHint);
+  signInBox.append(signInMsg, signInActions);
+
+  const keys = document.createElement('div');
+  keys.className = 'keys';
+  keys.innerHTML = '<div><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> newline · <kbd>Esc</kbd> stop · <kbd>/</kbd> commands (↑↓ · Tab completes)</div>'
+    + '<div>Tools mode runs commands and edits; switch to <b>plan</b> for read-only questions.</div>';
+
+  wrap.append(h2, p, signInBox, keys);
+  transcriptEl.appendChild(wrap);
 }
 
 function clearWelcome() {
@@ -1502,6 +1549,7 @@ function applyState(next) {
     authDot.setAttribute('role', 'img');
     authDot.setAttribute('aria-label', authLabel);
   }
+  updateWelcomeAuthCta();
 
   sendBtn.disabled = false;
   sendBtn.textContent = state.busy ? 'Queue' : 'Send';

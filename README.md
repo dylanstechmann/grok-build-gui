@@ -1,6 +1,6 @@
 # Grok Build GUI (VS Code extension + Web / iPhone PWA)
 
-> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.0`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
+> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.1`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
 
 ## What it does
 
@@ -158,12 +158,12 @@ npm run web -- --cwd /workspace/<repo>
 node web/server.js --cwd /workspace/<repo> --port 8765 --allow-simple-browser
 ```
 
-It prints a tokenized URL (and writes it atomically with mode `0600` to
-`~/.grok/gui-web-url`, unlinked on shutdown). The browser strips `?t=` from the
-URL immediately, exchanges the token at `POST /api/auth` for an `HttpOnly;
-SameSite=Strict` session cookie (`grok_sid`) plus `X-Grok-CSRF` header, and
-automatically falls back to a per-tab `sessionStorage` token inside cross-site
-VS Code Simple Browser iframes.
+It prints a tokenized URL with a `#t=` fragment (and writes it atomically with
+mode `0600` to `~/.grok/gui-web-url`, unlinked on shutdown). The browser strips
+`#t=` (and legacy `?t=`) from the URL immediately, exchanges the token at
+`POST /api/auth` for an `HttpOnly; SameSite=Strict` session cookie (`grok_sid`)
+plus `X-Grok-CSRF` header, and automatically falls back to a per-tab
+`sessionStorage` token inside cross-site VS Code Simple Browser iframes.
 
 ### Tailscale Serve + iPhone Home Screen PWA
 
@@ -252,6 +252,11 @@ first run.
 
 ## Version history
 
+### 0.8.1
+- **Live IPC & summary cancellation races**: `lib/live-ipc.js` now awaits `onNew()`/`onStop()`/`onSend()` before replying `200 OK` so `POST /api/live/new` followed immediately by `POST /api/live/send` cannot race with `clear` events; `cancelActiveSummary()` in `extension.js` and `web/server.js` synchronously clears `summarizing = false` and guards summary `finally` blocks with an active-summary generation token so asynchronously exiting cancelled summaries never cause spurious `409 Conflict` rejections or clobber subsequent turns.
+- **Web history queue & tombstones**: `web/server.js` now serializes `syncTrustedDiskHistory()`, `saveCurrentConversationToHistory()`, `deleteHistoryEntry()`, `clearAllHistory()`, `togglePinHistory()`, and `forkHistory()` disk updates through `historyQueue` and tracks `deletedHistoryIds` tombstones so `refreshCliInfo()` cannot resurrect deleted entries.
+- **Fast keep-alive shutdown & POSIX/logging/touch hardening**: `lib/live-ipc.js` and `web/server.js` call `closeIdleConnections()` / `closeAllConnections()` on shutdown so HTTP/1.1 keep-alive clients never stall exit; `lib/live-ipc.js` verifies POSIX UID ownership on `~/.grok/gui-live` and discovery files; `web/server.js` omits `open: http://.../#t=<token>` from stdout when `--token`/`--token-file` is provided; `media/chat.css` enlarges `details.thinking summary` and `.toolresult summary` to `44px` on coarse pointers.
+
 ### 0.8.0
 - **Shared core modules & turn reliability**: extracted `media/extra-args.js`, `lib/session.js`, and `lib/history.js`; added 8 MB NDJSON line cap with safe recovery, per-turn malformed-line/unknown-event diagnostic summary, unified `failed` + `turnResultFailed` signed-out detection, `destroyStdio()` on detach, post-kill fallback settlement timer, `runCliCommand` `SIGTERM` timeout reporting + truncation flags, `lib/events.js` fixes (`streamJsonSawTimestamp` dedupe guard, `failure`/`spawnError`, `[image: <media_type>]`, `streaming-json` `text`/`thought`), and `computeSessionStats()` session scoping so pre-compaction turns never resurrect `lastContextTokens`.
 - **History, upgrade & state correctness**: migrated metadata index to `grokBuild.conversations.v2` (preserving v0.5.0 rollback safety and clearing legacy `grokBuild.conversations` once migrated), deferred eager startup disk scans, serialized history disk ops, fixed true LRU caching, fixed `trimHistoryToLimit()` pass 2 protecting `activeConversationId`, added load-sequence tokens + `STATS_KEY` & `activeConversationId` persistence, coalesced `refreshCliInfo()` with `authEpoch` guard, added cancellable `summarizing` state & duplicate-fork guard, fixed `useTerminalContext()` (`copyLastCommandOutput` + `selectAll` fallback), and flushed pending transcripts on `deactivate()`.
@@ -273,11 +278,12 @@ first run.
 npm test                           # unit + integration tests (node:test) + smoke test
 for f in extension.js lib/*.js media/*.js web/server.js web/public/*.js test/*.js; do node --check "$f"; done
 npm run package                    # build zero-dependency .vsix
-code --install-extension grok-build-gui-0.8.0.vsix --force
+code --install-extension grok-build-gui-0.8.1.vsix --force
 ```
 
-`lib/events.js`, `lib/cli.js`, `lib/session.js`, `lib/history.js`, and `lib/slash.js`
-have zero VS Code dependencies; `media/` holds the webview (no build step, no runtime dependencies).
+`lib/events.js`, `lib/cli.js`, `lib/session.js`, `lib/history.js`, `lib/slash.js`,
+and `lib/live-ipc.js` have zero VS Code dependencies; `media/` holds the
+webview (no build step, no runtime dependencies).
 
 ## Verification & Credits
 
