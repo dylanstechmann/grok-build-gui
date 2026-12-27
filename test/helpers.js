@@ -49,6 +49,37 @@ function makeFakeProc() {
   return proc;
 }
 
+function makeStubSemantic(overrides = {}) {
+  const root = overrides.root || '';
+  return {
+    async describeTarget(absPath, _wsRoot, _deps) {
+      return Object.assign({
+        ok: true,
+        proxyUp: false,
+        ready: false,
+        name: 'workspace',
+        root: root || absPath || '',
+        scope: 'folder',
+        blocks: 0,
+        indexedAt: '',
+        source: '',
+        foundDim: 0,
+        detail: '',
+        summary: 'Embedding proxy is down. Search is unavailable.',
+        hint: '',
+      }, overrides);
+    },
+    async queryIndex() {
+      return { ok: false, notice: 'Embedding proxy is down. Search is unavailable.' };
+    },
+    async beginIndex() {
+      return { ok: false, notice: 'Embedding proxy is down. Search is unavailable.', promise: null };
+    },
+    isIndexing() { return Boolean(overrides.indexing); },
+    dispose() {},
+  };
+}
+
 function loadExtensionHarness(opts = {}) {
   const tmpDir = opts.tmpDir || fs.mkdtempSync(path.join(os.tmpdir(), 'grok-gui-ws-'));
   const tmpHome = opts.tmpHome || fs.mkdtempSync(path.join(os.tmpdir(), 'grok-gui-home-'));
@@ -265,11 +296,15 @@ function loadExtensionHarness(opts = {}) {
   };
 
   const extPath = path.join(ROOT, 'extension.js');
+  const semanticStub = opts.useRealSemantic ? null : (opts.semantic || makeStubSemantic({ root: tmpDir }));
   delete require.cache[require.resolve(extPath)];
   const origLoad = Module._load;
   Module._load = function (req, parent, isMain) {
     if (req === 'vscode') return vscodeStub;
     if (req === 'child_process') return cpStub;
+    if (semanticStub && req === './lib/semantic' && parent && parent.filename === extPath) {
+      return semanticStub;
+    }
     return origLoad.call(this, req, parent, isMain);
   };
   let ext;
@@ -418,12 +453,12 @@ function makeMinimalDom(ids, opts = {}) {
         const list = new El('div'); list.className = 'history-list';
         this.append(closeBtn, search, list);
       } else if (this._html.includes('slash-item')) {
-        const re = /<div\s+id="([^"]+)"\s+class="slash-item"[^>]*data-cmd="([^"]+)"/g;
+        const re = /<(button|div)\b[^>]*id="([^"]+)"[^>]*class="slash-item"[^>]*data-cmd="([^"]+)"/g;
         let m;
         while ((m = re.exec(this._html)) !== null) {
-          const item = new El('div', m[1]);
+          const item = new El(m[1], m[2]);
           item.className = 'slash-item';
-          item.dataset.cmd = m[2];
+          item.dataset.cmd = m[3];
           item.setAttribute('role', 'option');
           this.append(item);
         }
@@ -478,6 +513,8 @@ function makeMinimalDom(ids, opts = {}) {
     }
     focus() { doc.activeElement = this; }
     scrollIntoView() {}
+    setPointerCapture() {}
+    releasePointerCapture() {}
     setAttribute(k, v) { this._attrs[k] = String(v); this[k] = String(v); }
     getAttribute(k) { return k in this._attrs ? this._attrs[k] : this[k]; }
     removeAttribute(k) { delete this._attrs[k]; delete this[k]; }
@@ -514,6 +551,7 @@ function makeMinimalDom(ids, opts = {}) {
       const walk = (node) => {
         for (const c of node.children) {
           if (sel.startsWith('.') && (c.className.split(/\s+/).includes(sel.slice(1)) || c.classList.contains(sel.slice(1)))) out.push(c);
+          else if (sel === '[data-send]' && typeof c.getAttribute === 'function' && c.getAttribute('data-send') != null) out.push(c);
           else if (sel.startsWith('[data-tab=') && c.dataset.tab && sel.includes(c.dataset.tab)) out.push(c);
           else if (c.tagName === sel.toUpperCase()) out.push(c);
           walk(c);
@@ -561,9 +599,18 @@ function makeMinimalDom(ids, opts = {}) {
     innerHeight: 600,
     innerWidth: 320,
     addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+    removeEventListener: (ev, fn) => {
+      if (!winListeners[ev]) return;
+      winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+    },
+    dispatch: (ev, obj = {}) => {
+      const eventObj = Object.assign({ preventDefault() {} }, obj);
+      (winListeners[ev] || []).slice().forEach((fn) => fn(eventObj));
+      return eventObj;
+    },
     dispatchMessage: (data, extra) => {
       const evObj = Object.assign({ data }, extra || {});
-      (winListeners.message || []).forEach((fn) => fn(evObj));
+      (winListeners.message || []).slice().forEach((fn) => fn(evObj));
     },
   };
   const sandbox = {
@@ -619,6 +666,7 @@ module.exports = {
   ROOT,
   waitFor,
   makeFakeProc,
+  makeStubSemantic,
   loadExtensionHarness,
   makeMinimalDom,
 };

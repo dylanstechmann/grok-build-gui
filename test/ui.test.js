@@ -13,7 +13,9 @@ function loadChatDom(opts = {}) {
     ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
     ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
     'statsLabel', 'authDot', 'hint', ['fileCtx', 'button'], 'ctxbar', 'ctxbarfill', 'ctxbarlabel',
+    'nowBar',
     ['newChat', 'button'], ['history', 'button'], ['settings', 'button'], 'queueRow',
+    'mcpList', 'mcpSummary',
   ], opts);
   const src = fs.readFileSync(path.join(ROOT, 'media/chat.js'), 'utf8');
   vm.runInNewContext(src, dom.sandbox, { filename: 'media/chat.js' });
@@ -131,8 +133,13 @@ test('chat.js: settles in-flight tool spinners on Stop, Retry captures failed tu
   const dom = loadChatDom();
 
   // Turn 1 fails with an in-flight tool spinner
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
   dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'First failed prompt' } });
   dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 'tool-inflight', name: 'Shell', args: { command: 'sleep 99' } } });
+  const now = dom.byId.get('nowBar');
+  assert.equal(now.textContent, 'Running · Shell');
+  assert.equal(now.textContent.includes('sleep'), false);
+  assert.equal(now.textContent.includes('99'), false);
   dom.win.dispatchMessage({ type: 'event', event: { kind: 'result', ok: false, errors: ['Rate limit hit'] } });
   dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_end', cancelled: true, code: 143 } });
 
@@ -183,6 +190,13 @@ test('chat.js: settles in-flight tool spinners on Stop, Retry captures failed tu
     },
   });
   assert.ok(dom.byId.get('ctxbar').classList.contains('hidden'), 'contextWindowTokens=-1 must hide ctxbar');
+
+  dom.win.dispatchMessage({
+    type: 'state',
+    state: { contextWindowTokens: 0, sessionStats: null, busy: false },
+  });
+  assert.ok(dom.byId.get('ctxbar').classList.contains('hidden'), 'empty context bar must stay hidden until token stats arrive');
+  assert.equal(dom.byId.get('nowBar').textContent.includes('Shell'), false);
 
   // #fileCtx updates aria-pressed and shows active filename
   dom.win.dispatchMessage({ type: 'state', state: { autoIncludeActiveFile: true, activeFileName: 'server.js' } });
@@ -570,6 +584,32 @@ test('HTML contract: getWebviewHtml, getSettingsHtml, and web/public/index.html 
     assert.ok(chatHtml.includes('role="img"'));
     assert.ok(chatHtml.includes('role="combobox"'));
     assert.ok(chatHtml.includes('viewport-fit=cover'));
+    assert.ok(chatHtml.includes('<meta name="color-scheme" content="light dark" />'), 'getWebviewHtml must declare color-scheme meta');
+    assert.ok(chatHtml.includes('role="log" aria-label="Conversation"'), '#transcript must have role="log"');
+    assert.ok(chatHtml.includes('id="cmdDock" class="cmd-dock" role="group"'), '#cmdDock must use role="group"');
+    assert.equal(chatHtml.includes('data-send="/skills"'), false, 'redundant Skills chip must be removed from #cmdDock');
+    assert.ok(chatHtml.includes('id="cmdResizeHandle"'), 'command list needs vertical drag resize handle');
+    assert.ok(chatHtml.indexOf('id="cmdResizeHandle"') < chatHtml.indexOf('id="cmdToggle"'), '#cmdResizeHandle must be placed at the top of #cmdBlock');
+    assert.doesNotMatch(chatHtml, /id="(?:cmdToggle|codeToggle|mcpToggle)"[^>]*aria-label=/, 'drawer toggle buttons must not override live summary counts with aria-label');
+    assert.ok(chatHtml.includes('class="mcp-block is-collapsed"'), 'MCP section must start collapsed by default');
+    assert.ok(chatHtml.includes('Opening this view does not index.'), 'code search copy must be view-neutral');
+    assert.equal(chatHtml.includes('0.8.2-mcp10'), false, 'webview asset cache-buster must not hardcode 0.8.2-mcp10');
+    assert.ok(chatHtml.includes('id="cmdToggle"'), 'command list needs a labeled toggle');
+    assert.ok(chatHtml.includes('id="cmdTaller"') && chatHtml.includes('id="cmdShorter"'), 'command list needs taller and shorter controls');
+    assert.ok(chatHtml.includes('id="slash-menu"'), 'command list lives in the page');
+    assert.ok(chatHtml.includes('id="codeToggle"') && chatHtml.includes('id="codeSearch"') && chatHtml.includes('id="codeBody"'));
+    assert.ok(chatHtml.includes('class="code-search is-collapsed"'));
+    assert.ok(chatHtml.includes('data-send="/plan"') && chatHtml.includes('data-send="/review-team"') && chatHtml.includes('data-send="/boost"'));
+    assert.ok(webHtml.includes('<meta name="color-scheme" content="light dark" />'), 'web/public/index.html must declare color-scheme meta');
+    assert.ok(webHtml.includes('role="log" aria-label="Conversation"'), 'web #transcript must have role="log"');
+    assert.ok(webHtml.includes('id="cmdDock" class="cmd-dock" role="group"'), 'web #cmdDock must use role="group"');
+    assert.equal(webHtml.includes('data-send="/skills"'), false, 'web #cmdDock must omit redundant Skills chip');
+    assert.ok(webHtml.includes('class="mcp-block is-collapsed"'), 'web MCP section must start collapsed');
+    assert.ok(webHtml.includes('id="cmdToggle"') && webHtml.includes('id="cmdTaller"') && webHtml.includes('id="slash-menu"') && webHtml.includes('id="cmdResizeHandle"'));
+    assert.ok(webHtml.indexOf('id="cmdResizeHandle"') < webHtml.indexOf('id="cmdToggle"'), 'web #cmdResizeHandle must be placed at the top of #cmdBlock');
+    assert.doesNotMatch(webHtml, /id="(?:cmdToggle|codeToggle|mcpToggle)"[^>]*aria-label=/, 'web drawer toggle buttons must not override live summary counts with aria-label');
+    assert.ok(webHtml.includes('id="codeToggle"') && webHtml.includes('id="codeSearch"') && webHtml.includes('class="code-search is-collapsed"'));
+    assert.ok(webHtml.includes('data-send="/plan"') && webHtml.includes('data-send="/review"') && webHtml.includes('data-send="/boost"'));
 
     for (const id of ['back', 'tabbtn-general', 'tabbtn-auth', 'tabbtn-history', 'tabbtn-about', 'tab-general', 'tab-auth', 'tab-history', 'tab-about', 'setting-model', 'setting-mode', 'setting-showthinking', 'setting-exepath', 'setting-extraargs', 'setting-includefile', 'setting-ctxwindow', 'setting-compactmodel', 'setting-streampartial', 'setting-effort', 'setting-timestamps', 'setting-save', 'setting-dirty', 'setting-error', 'auth-status', 'auth-signin', 'auth-signout', 'auth-refresh', 'setting-maxhistory', 'history-save-max', 'history-list', 'history-clear', 'history-list-out', 'confirm-clear-dialog', 'cli-version']) {
       assert.ok(settingsHtml.includes(`id="${id}"`), `getSettingsHtml missing id="${id}"`);
@@ -623,6 +663,9 @@ test('chat.js & chat.css: signed-out welcome Sign In CTA and coarse-pointer 44px
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*44px/);
   assert.match(css, /details\.thinking\s+summary,\s*\.toolresult\s+summary\s*\{[^}]*min-block-size:\s*44px/s);
   assert.match(css, /\.slash-item\s*\{[^}]*min-block-size:\s*44px/s);
+  assert.doesNotMatch(css, /\.slash-menu\s*\{[^}]*resize:\s*vertical/s, 'native resize: vertical must be removed to avoid dual handles');
+  assert.match(css, /\.slash-menu\s*\{[^}]*min-height:\s*100px/s);
+  assert.doesNotMatch(css, /\.slash-menu\s*\{[^}]*position:\s*fixed/s);
   assert.match(css, /\.history-row\s+\.history-actions\s+button/);
   assert.match(css, /\.queue-chip/);
   assert.match(css, /\.copy/);
@@ -681,4 +724,187 @@ test('chat.js: Web mode welcome CTA copies command + refreshes auth without clea
   firstItem.dispatch('click');
   assert.equal(input.value, firstItem.dataset.cmd + ' ');
   assert.equal(slashMenu.classList.contains('hidden'), true);
+});
+
+test('chat.js: workbench drawers (Commands/Code/MCP), pinned Enter safety, Taller/Shorter focus preservation, draft-preserving chips, and #nowBar tool clearing', async () => {
+  const dom = makeMinimalDom([
+    'transcript', 'srStatus', ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
+    ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
+    'statsLabel', 'authDot', 'hint', 'queueRow', 'nowBar',
+    'workbench', 'cmdDock', 'cmdBlock', 'cmdSummary', 'slash-menu', 'cmdResizeHandle',
+    ['cmdToggle', 'button'], ['cmdShorter', 'button'], ['cmdTaller', 'button'],
+    'codeBlock', 'codeSummary', 'codeBody', ['codeToggle', 'button'], ['codeRefresh', 'button'], ['codeSearch', 'button'],
+    'mcpList', 'mcpSummary', ['mcpEmpty', 'p'], ['mcpToggle', 'button'], ['mcpBtn', 'button'], ['mcpRefresh', 'button'], ['mcpSave', 'button'],
+    ['planChip', 'button'], ['usageChip', 'button'], ['skillsChip', 'button'],
+  ]);
+  // Nest real workbench hierarchy
+  const wb = dom.byId.get('workbench');
+  const cmdBlock = dom.byId.get('cmdBlock');
+  cmdBlock.className = 'cmd-block is-collapsed';
+  cmdBlock.classList.add('cmd-block', 'is-collapsed');
+  const slashEl = dom.byId.get('slash-menu');
+  slashEl.className = 'slash-menu hidden';
+  slashEl.classList.add('slash-menu', 'hidden');
+  slashEl.setAttribute('hidden', '');
+  cmdBlock.append(slashEl, dom.byId.get('cmdResizeHandle'));
+  const mcpBlock = dom.doc.createElement('div');
+  mcpBlock.className = 'mcp-block is-collapsed';
+  mcpBlock.classList.add('mcp-block', 'is-collapsed');
+  mcpBlock.append(dom.byId.get('mcpList'), dom.byId.get('mcpEmpty'));
+  const codeBlock = dom.byId.get('codeBlock');
+  codeBlock.className = 'code-search is-collapsed';
+  codeBlock.classList.add('code-search', 'is-collapsed');
+  codeBlock.append(dom.byId.get('codeBody'));
+  wb.append(dom.byId.get('cmdDock'), cmdBlock, codeBlock, mcpBlock);
+
+  dom.byId.get('planChip').setAttribute('data-send', '/plan');
+  dom.byId.get('usageChip').setAttribute('data-send', '/usage');
+  dom.byId.get('skillsChip').setAttribute('data-send', '/skills');
+  dom.byId.get('cmdToggle').setAttribute('aria-expanded', 'false');
+  dom.byId.get('mcpToggle').setAttribute('aria-expanded', 'false');
+  dom.byId.get('codeToggle').setAttribute('aria-expanded', 'false');
+  dom.byId.get('mcpList').setAttribute('hidden', '');
+  dom.byId.get('codeBody').setAttribute('hidden', '');
+
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'media/chat.js'), 'utf8'), dom.sandbox, { filename: 'media/chat.js' });
+  const input = dom.byId.get('input');
+  const toggle = dom.byId.get('cmdToggle');
+  const taller = dom.byId.get('cmdTaller');
+  const shorter = dom.byId.get('cmdShorter');
+  const menu = dom.byId.get('slash-menu');
+
+  // 1. Open Commands: keeps focus on #cmdToggle, renders <button role="option"> rows, does NOT set aria-activedescendant while not filtering /, and preserves focus when Shorter/Taller disables!
+  dom.posted.length = 0;
+  toggle.focus();
+  toggle.dispatch('click');
+  assert.equal(menu.classList.contains('hidden'), false, 'Commands header opens the list');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(dom.doc.activeElement, toggle, 'clicking #cmdToggle must keep focus on #cmdToggle (not steal to #input)');
+  assert.equal(input.getAttribute('aria-expanded'), 'false', 'pinned Commands with non-slash input must not set aria-expanded=true on #input');
+  assert.equal(input.getAttribute('aria-activedescendant'), undefined, 'pinned Commands with non-slash input must not set aria-activedescendant on #input');
+  const renderedOpts = menu.querySelectorAll('.slash-item');
+  assert.ok(renderedOpts.length > 0 && renderedOpts[0].tagName === 'BUTTON' && renderedOpts[0].getAttribute('role') === 'option', '.slash-item rows must render as native <button role="option">');
+  assert.match(dom.byId.get('cmdSummary').textContent, /commands/);
+
+  // 1b. Exact alias sorting: typing `/m` puts `/model` (alias `/m`) at index 0 ahead of `/mcp`!
+  input.value = '/m';
+  input.dispatch('input');
+  assert.equal(input.getAttribute('aria-expanded'), 'true');
+  assert.equal(input.getAttribute('aria-activedescendant'), 'slash-opt-0');
+  const mItems = menu.querySelectorAll('.slash-item');
+  assert.equal(mItems[0].dataset.cmd, '/model', 'exact alias /m must rank /model at index 0 ahead of /mcp');
+  input.value = '';
+  input.dispatch('input');
+
+  // 1c. Top #cmdResizeHandle pointer drag (upward grows height) + ArrowUp/ArrowDown keyboard resize + #cmdSummary sync!
+  const handle = dom.byId.get('cmdResizeHandle');
+  menu.getBoundingClientRect = () => ({ left: 0, top: 200, right: 300, bottom: 460, width: 300, height: 260 });
+  handle.dispatch('pointerdown', { clientY: 300, pointerId: 1 });
+  dom.win.dispatch('pointermove', { clientY: 240 }); // drag UP 60px -> grows 260 + 60 = 320px
+  assert.equal(menu.style.height, '320px', 'top resize handle upward drag must grow #slash-menu');
+  assert.equal(handle.getAttribute('aria-valuenow'), '320');
+  assert.match(dom.byId.get('cmdSummary').textContent, /custom/);
+  dom.win.dispatch('pointerup');
+  handle.dispatch('keydown', { key: 'ArrowUp' });
+  assert.equal(menu.style.height, '344px', 'ArrowUp on resize handle must grow #slash-menu by 24px');
+  handle.dispatch('keydown', { key: 'ArrowDown' });
+  assert.equal(menu.style.height, '320px', 'ArrowDown on resize handle must shrink #slash-menu by 24px');
+  assert.equal(handle.getAttribute('aria-valuenow'), '320');
+
+  taller.focus();
+  taller.dispatch('click');
+  assert.equal(menu.dataset.size, 'tall', 'Taller grows the open command list');
+  assert.equal(taller.disabled, true);
+  assert.equal(dom.doc.activeElement, shorter, 'disabling focused Taller must move focus to enabled Shorter');
+
+  shorter.focus();
+  shorter.dispatch('click');
+  assert.equal(menu.dataset.size, 'fit');
+  shorter.focus();
+  shorter.dispatch('click');
+  assert.equal(menu.dataset.size, 'short');
+  assert.equal(shorter.disabled, true);
+  assert.equal(dom.doc.activeElement, taller, 'disabling focused Shorter must move focus to enabled Taller');
+  assert.equal(menu.style.maxHeight, '', 'the list must not get a tiny inline max-height');
+
+  // 1d. Narrow-pane accordion: opening Code collapses Commands, opening MCP collapses Code, opening Commands collapses MCP!
+  dom.win.innerWidth = 360;
+  dom.byId.get('codeToggle').dispatch('click');
+  assert.equal(dom.byId.get('codeToggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false', 'opening Code on narrow pane must collapse Commands');
+  assert.equal(menu.classList.contains('hidden'), true);
+  dom.byId.get('mcpToggle').dispatch('click');
+  assert.equal(dom.byId.get('mcpToggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(dom.byId.get('codeToggle').getAttribute('aria-expanded'), 'false', 'opening MCP on narrow pane must collapse Code');
+  toggle.dispatch('click');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(dom.byId.get('mcpToggle').getAttribute('aria-expanded'), 'false', 'opening Commands on narrow pane must collapse MCP');
+
+  // 2. Pinned Commands stays open on blur, AND Enter submits normal text & `/search auth` without overwriting with `/plan`!
+  input.dispatch('blur');
+  await new Promise((r) => setTimeout(r, 180));
+  assert.equal(menu.classList.contains('hidden'), false, 'a pinned command list stays open when the composer blurs');
+
+  dom.posted.length = 0;
+  input.value = 'fix login bug';
+  input.dispatch('keydown', { key: 'Enter', shiftKey: false });
+  assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === 'fix login bug'), 'pinned Commands Enter must submit normal text verbatim, never overwrite with /plan');
+  assert.equal(menu.classList.contains('hidden'), true, 'submitting closes pinned Commands');
+
+  // Clear sendPending via state update, re-pin Commands, and test `/search auth` + Enter
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  toggle.dispatch('click');
+  assert.equal(menu.classList.contains('hidden'), false);
+  dom.posted.length = 0;
+  input.value = '/search auth';
+  input.dispatch('keydown', { key: 'Enter', shiftKey: false });
+  assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === '/search auth'), 'pinned Commands Enter must submit /search auth verbatim');
+  assert.equal(menu.classList.contains('hidden'), true);
+
+  // 3. Same header opens & closes Commands; fallback /skills chip opens without sending
+  toggle.dispatch('click');
+  assert.equal(menu.classList.contains('hidden'), false);
+  toggle.dispatch('click');
+  assert.equal(menu.classList.contains('hidden'), true, 'the same header closes the list');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  dom.posted.length = 0;
+  dom.byId.get('skillsChip').dispatch('click');
+  assert.equal(menu.classList.contains('hidden'), false, 'Skills opens the command list');
+  assert.equal(dom.posted.some((m) => m.type === 'send'), false, 'Skills chip must not send /skills');
+  toggle.dispatch('click');
+
+  // 4. Quick-action chips preserve composer drafts!
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  dom.posted.length = 0;
+  input.value = 'my draft notes';
+  dom.byId.get('usageChip').dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === '/usage'), 'utility chip dispatches directly');
+  assert.equal(input.value, 'my draft notes', 'utility chip must NEVER wipe composer draft');
+
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  dom.posted.length = 0;
+  input.value = 'refactor auth';
+  dom.byId.get('planChip').dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === '/plan refactor auth'), 'steering chip must prepend command to existing draft');
+
+  // 5. #nowBar clears currentToolName on tool_end, turn_error, AND applyState({ busy: false })!
+  const now = dom.byId.get('nowBar');
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 't1', name: 'Read', args: {} } });
+  assert.equal(now.textContent, 'Running · Read');
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_end', id: 't1', name: 'Read', ok: true, result: 'ok' } });
+  assert.equal(now.textContent, 'Running', 'tool_end must clear currentToolName from #nowBar');
+
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 't2', name: 'Bash', args: {} } });
+  assert.equal(now.textContent, 'Running · Bash');
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_error', message: 'boom' } });
+  assert.equal(now.textContent, 'Running', 'turn_error must clear currentToolName from #nowBar');
+
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 't3', name: 'Grep', args: {} } });
+  assert.equal(now.textContent, 'Running · Grep');
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  assert.equal(now.classList.contains('hidden'), true, 'applyState({ busy: false }) must clear currentToolName and hide #nowBar');
+  assert.equal(now.textContent, '');
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
+  assert.equal(now.textContent, 'Running', 'stale tool name must not reappear when next turn starts');
 });

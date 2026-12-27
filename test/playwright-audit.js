@@ -13,7 +13,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const { ROOT, makeFakeProc } = require('./helpers');
+const { ROOT, makeFakeProc, makeStubSemantic } = require('./helpers');
 const { createWebServer } = require(path.join(ROOT, 'web/server.js'));
 
 function loadPlaywright() {
@@ -89,6 +89,16 @@ function createMockSpawn(cliState) {
           proc.stdout.emit('data', 'Not logged in.\n');
         } else {
           proc.stdout.emit('data', 'You are logged in with grok.com.\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\n');
+        }
+        proc.exitCode = 0;
+        proc.emit('close', 0, null);
+      });
+      return proc;
+    }
+    if (args[0] === 'mcp') {
+      setImmediate(() => {
+        if (args[1] === 'list') {
+          proc.stdout.emit('data', '  blender: /usr/bin/mcp-for-blender\n  github: /usr/bin/gh-mcp (disabled)\n');
         }
         proc.exitCode = 0;
         proc.emit('close', 0, null);
@@ -174,18 +184,50 @@ async function auditTouchTargets(page, label, selector) {
     const bad = [];
     const els = document.querySelectorAll(sel);
     for (const el of els) {
-      if (el.closest('.hidden') || el.closest('dialog:not([open])')) continue;
+      if (el.closest('.hidden') || el.closest('[hidden]') || el.closest('dialog:not([open])')) continue;
       const cs = getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      const r = el.getBoundingClientRect();
+      // For checkboxes wrapped in an explicit hit-target label, audit the clickable label area.
+      const target = (el.tagName === 'INPUT' && el.type === 'checkbox' && el.closest('label'))
+        ? el.closest('label')
+        : el;
+      const r = target.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) continue;
-      if (r.height < 43.5) {
-        bad.push({ tag: el.tagName, id: el.id || '', cls: el.className || '', h: Math.round(r.height * 10) / 10 });
+      if (r.width < 43.5 || r.height < 43.5) {
+        bad.push({
+          tag: target.tagName,
+          id: target.id || '',
+          cls: target.className || '',
+          w: Math.round(r.width * 10) / 10,
+          h: Math.round(r.height * 10) / 10,
+        });
       }
     }
     return bad;
   }, selector);
-  assert.deepEqual(undersized, [], `${label}: touch targets < 44px on coarse pointer: ${JSON.stringify(undersized)}`);
+  assert.deepEqual(undersized, [], `${label}: touch targets < 44x44px on coarse pointer: ${JSON.stringify(undersized)}`);
+}
+
+async function measureSlashContrast(page) {
+  return page.evaluate(() => {
+    const effBg = (el) => {
+      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const bg = getComputedStyle(cur).backgroundColor;
+        if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg;
+      }
+      return getComputedStyle(document.body).backgroundColor || 'rgb(255, 255, 255)';
+    };
+    const menu = document.getElementById('slash-menu');
+    const cmd = menu && menu.querySelector('.slash-cmd');
+    const desc = menu && menu.querySelector('.slash-desc');
+    const bg = menu ? effBg(menu) : '';
+    return {
+      menuH: menu ? Math.round(menu.getBoundingClientRect().height) : 0,
+      bg,
+      cmdFg: cmd ? getComputedStyle(cmd).color : '',
+      descFg: desc ? getComputedStyle(desc).color : '',
+    };
+  });
 }
 
 async function runProfileAudit(browser, profile) {
@@ -202,6 +244,15 @@ async function runProfileAudit(browser, profile) {
     bind: '127.0.0.1',
     token,
     trustWorkspace: true,
+    semantic: makeStubSemantic({
+      root: tmpCwd,
+      proxyUp: true,
+      ready: true,
+      source: 'local',
+      blocks: 42,
+      indexedAt: '2026-12-27T00:00:00Z',
+      summary: '42 blocks · updated 2026-12-27T00:00:00Z',
+    }),
     spawn: createMockSpawn(cliState),
     logger: { info() {}, warn() {}, error() {} },
   });
@@ -268,12 +319,14 @@ async function runProfileAudit(browser, profile) {
       const cs = getComputedStyle(document.documentElement);
       const sendCs = getComputedStyle(document.getElementById('send'));
       const bodyCs = getComputedStyle(document.body);
+      const transcriptRect = document.getElementById('transcript').getBoundingClientRect();
       return {
         hasLightMeta: Boolean(lightMeta && lightMeta.getAttribute('content')),
         hasDarkMeta: Boolean(darkMeta && darkMeta.getAttribute('content')),
         signInText: signInText.trim(),
         scrollWidth: document.documentElement.scrollWidth,
         innerWidth: window.innerWidth,
+        transcriptHeight: Math.round(transcriptRect.height),
         bodyBg: bodyCs.backgroundColor,
         bodyFg: bodyCs.color,
         btnBg: sendCs.backgroundColor,
@@ -288,6 +341,11 @@ async function runProfileAudit(browser, profile) {
     assert.ok(
       initialAudit.scrollWidth <= initialAudit.innerWidth,
       `${name}: initial horizontal overflow ${initialAudit.scrollWidth} > ${initialAudit.innerWidth}`
+    );
+    const minTranscriptH = viewport.height <= 450 ? 48 : (viewport.width <= 430 ? 140 : 180);
+    assert.ok(
+      initialAudit.transcriptHeight >= minTranscriptH,
+      `${name}: initial #transcript height ${initialAudit.transcriptHeight}px < ${minTranscriptH}px`
     );
 
     const textContrast = contrastRatio(initialAudit.bodyFg, initialAudit.bodyBg);
@@ -316,7 +374,47 @@ async function runProfileAudit(browser, profile) {
       const welcomeStillPresent = await page.locator('.welcome').count();
       assert.equal(welcomeStillPresent, 1, `${name}: pre-turn notice from Refresh status must NOT clear .welcome`);
 
-      // 2. Slash menu: open with `/mo`, check coarse-pointer 44px height on mobile, tap/click item cleanly
+      // 2. Workbench drawers: Commands (#cmdToggle -> #cmdTaller -> #cmdShorter + WCAG contrast + mobile touch targets), MCP (#mcpToggle/#mcpBtn), Code (#codeToggle)
+      await page.click('#cmdToggle');
+      await page.waitForSelector('#slash-menu:not(.hidden)');
+      if (isMobile) {
+        await auditTouchTargets(page, `${name} (commands-open)`, '#cmdBlock button');
+      }
+      const fitMetrics = await measureSlashContrast(page);
+      const cmdCr = contrastRatio(fitMetrics.cmdFg, fitMetrics.bg);
+      const descCr = contrastRatio(fitMetrics.descFg, fitMetrics.bg);
+      assert.ok(cmdCr >= 4.5, `${name}: .slash-cmd contrast ${cmdCr.toFixed(2)} < 4.5 (${fitMetrics.cmdFg} on ${fitMetrics.bg})`);
+      assert.ok(descCr >= 4.5, `${name}: .slash-desc contrast ${descCr.toFixed(2)} < 4.5 (${fitMetrics.descFg} on ${fitMetrics.bg})`);
+
+      await page.click('#cmdTaller');
+      await page.waitForTimeout(40);
+      const tallH = await page.locator('#slash-menu').evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      assert.ok(tallH > fitMetrics.menuH, `${name}: #cmdTaller must grow #slash-menu (${tallH} <= ${fitMetrics.menuH})`);
+
+      await page.click('#cmdShorter');
+      await page.click('#cmdShorter');
+      await page.waitForTimeout(40);
+      const shortH = await page.locator('#slash-menu').evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      assert.ok(shortH < tallH, `${name}: #cmdShorter must shrink #slash-menu (${shortH} >= ${tallH})`);
+      await page.click('#cmdToggle');
+      await page.waitForFunction(() => document.getElementById('slash-menu').getBoundingClientRect().height === 0);
+
+      // MCP drawer opens via #mcpToggle and collapses cleanly to height 0 via #mcpBtn
+      await page.click('#mcpToggle');
+      await page.waitForFunction(() => document.getElementById('mcpList').getBoundingClientRect().height > 0);
+      if (isMobile) {
+        await auditTouchTargets(page, `${name} (mcp-open)`, '#mcpList button, #mcpList input');
+      }
+      await page.click('#mcpBtn');
+      await page.waitForFunction(() => document.getElementById('mcpList').getBoundingClientRect().height === 0);
+
+      // Code drawer opens via #codeToggle and closes cleanly to height 0
+      await page.click('#codeToggle');
+      await page.waitForFunction(() => document.getElementById('codeBody').getBoundingClientRect().height > 0);
+      await page.click('#codeToggle');
+      await page.waitForFunction(() => document.getElementById('codeBody').getBoundingClientRect().height === 0);
+
+      // 2b. Slash menu via `/mo`: check coarse-pointer 44px height on mobile, tap/click item cleanly
       await page.fill('#input', '/mo');
       await page.waitForSelector('#slash-menu:not(.hidden)');
       if (isMobile) {
@@ -380,20 +478,79 @@ async function runProfileAudit(browser, profile) {
       });
     }
 
-    // Ignore expected 401 fetch noise only on intentional unauthenticated cold-load check?
-    // Wait: Chromium logs `Failed to load resource: 401` on the initial probeExistingSession() GET /api/auth/session
-    // during cold unpaired loads — filter only that expected 401 resource message on cold unpaired profiles!
-    const unexpectedConsoleErrors = profile.useHashToken || profile.useQueryToken
-      ? consoleErrors
-      : consoleErrors.filter((m) => !/status of 401/.test(m));
-
-    assert.deepEqual(unexpectedConsoleErrors, [], `${name}: unexpected console errors: ${unexpectedConsoleErrors.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `${name}: unexpected console errors: ${consoleErrors.join('; ')}`);
     assert.deepEqual(pageErrors, [], `${name}: unexpected pageerrors: ${pageErrors.join('; ')}`);
     console.log(
-      `PASS [${name}] (${viewport.width}x${viewport.height}, ${colorScheme}, overflow=${initialAudit.scrollWidth}/${initialAudit.innerWidth}, textCR=${textContrast.toFixed(2)}, btnCR=${btnContrast.toFixed(2)})`
+      `PASS [${name}] (${viewport.width}x${viewport.height}, ${colorScheme}, transcriptH=${initialAudit.transcriptHeight}px, overflow=${initialAudit.scrollWidth}/${initialAudit.innerWidth}, textCR=${textContrast.toFixed(2)}, btnCR=${btnContrast.toFixed(2)})`
     );
   } finally {
     await context.close();
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+}
+
+async function runFallbackContrastAudit(browser) {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-pw-fb-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-pw-fb-c-'));
+  const token = 'pw-audit-fallback-token-01';
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    port: 0,
+    bind: '127.0.0.1',
+    token,
+    trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd, proxyUp: true, ready: true, source: 'local', blocks: 42, summary: '42 blocks' }),
+    spawn: createMockSpawn({ signedIn: true }),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const port = await app.start(0, 0);
+  try {
+    for (const colorScheme of ['light', 'dark']) {
+      const ctx = await browser.newContext({ viewport: { width: 360, height: 820 }, colorScheme });
+      const page = await ctx.newPage();
+      // Strip /public/theme.css to simulate VS Code HTML fallback when --vscode-* vars are absent
+      await page.route('**/public/theme.css', (route) => route.fulfill({ status: 200, contentType: 'text/css', body: '' }));
+      await page.goto(`http://127.0.0.1:${port}/#t=${encodeURIComponent(token)}`, { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('.welcome');
+      await page.click('#cmdToggle');
+      await page.waitForSelector('#slash-menu:not(.hidden)');
+      const m = await page.evaluate(() => {
+        const effBg = (el) => {
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const bg = getComputedStyle(cur).backgroundColor;
+            if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') return bg;
+          }
+          return 'rgb(255, 255, 255)';
+        };
+        const menu = document.getElementById('slash-menu');
+        const cmd = menu.querySelector('.slash-cmd');
+        const desc = menu.querySelector('.slash-desc');
+        const send = document.getElementById('send');
+        return {
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+          bodyFg: getComputedStyle(document.body).color,
+          sendBg: getComputedStyle(send).backgroundColor,
+          sendFg: getComputedStyle(send).color,
+          menuBg: effBg(menu),
+          cmdFg: getComputedStyle(cmd).color,
+          descFg: getComputedStyle(desc).color,
+        };
+      });
+      const bodyCR = contrastRatio(m.bodyFg, m.bodyBg);
+      const sendCR = contrastRatio(m.sendFg, m.sendBg);
+      const cmdCR = contrastRatio(m.cmdFg, m.menuBg);
+      const descCR = contrastRatio(m.descFg, m.menuBg);
+      assert.ok(bodyCR >= 4.5, `fallback-${colorScheme}: body CR ${bodyCR.toFixed(2)} < 4.5`);
+      assert.ok(sendCR >= 4.5, `fallback-${colorScheme}: send CR ${sendCR.toFixed(2)} < 4.5`);
+      assert.ok(cmdCR >= 4.5, `fallback-${colorScheme}: .slash-cmd CR ${cmdCR.toFixed(2)} < 4.5 (${m.cmdFg} on ${m.menuBg})`);
+      assert.ok(descCR >= 4.5, `fallback-${colorScheme}: .slash-desc CR ${descCR.toFixed(2)} < 4.5 (${m.descFg} on ${m.menuBg})`);
+      console.log(`PASS [fallback-${colorScheme}] (no theme.css, bodyCR=${bodyCR.toFixed(2)}, sendCR=${sendCR.toFixed(2)}, cmdCR=${cmdCR.toFixed(2)}, descCR=${descCR.toFixed(2)})`);
+      await ctx.close();
+    }
+  } finally {
     await app.shutdown();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
@@ -421,7 +578,8 @@ async function main() {
     for (const profile of profiles) {
       await runProfileAudit(browser, profile);
     }
-    console.log(`Playwright real-Chromium audit PASSED (all ${profiles.length} desktop/300px-sidebar/iPhone portrait+landscape light/dark profiles green)`);
+    await runFallbackContrastAudit(browser);
+    console.log(`Playwright real-Chromium audit PASSED (all ${profiles.length} desktop/300px-sidebar/iPhone portrait+landscape light/dark profiles + fallback contrast checks green)`);
   } finally {
     if (browser) await browser.close();
   }

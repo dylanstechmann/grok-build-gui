@@ -46,6 +46,28 @@ async function run() {
     assert.ok(view.msgs.some((m) => m.type === 'event' && m.event && /Current model/.test(m.event.text)), '/model emits current model notice');
 
     view.msgs.length = 0;
+    const beforePlan = h.spawned.length;
+    await view.send({ type: 'send', text: '/plan ship the panel' });
+    assert.equal(h.spawned.length, beforePlan + 1, '/plan spawns one turn');
+    const planSpawn = h.spawned[h.spawned.length - 1];
+    assert.ok(planSpawn.args.includes('--reasoning-effort'), '/plan sets reasoning effort for that turn');
+    assert.ok(planSpawn.args.includes('high'), '/plan raises an empty effort to high');
+    assert.ok(planSpawn.proc.stdin.written.includes('Plan the work'), '/plan sends the steer prompt');
+    assert.ok(planSpawn.proc.stdin.written.includes('Task: ship the panel'), '/plan includes the task');
+    assert.equal(h.configValues.reasoningEffort, '', '/plan does not persist the effort override');
+    const planStart = view.msgs.find((m) => m.type === 'event' && m.event && m.event.kind === 'turn_start');
+    assert.ok(planStart && planStart.event.prompt === '/plan ship the panel', '/plan shows the command, not the wrapped prompt');
+    planSpawn.proc.exitCode = 0;
+    planSpawn.proc.emit('close', 0, null);
+
+    view.msgs.length = 0;
+    await view.send({ type: 'send', text: '/review' });
+    const reviewSpawn = h.spawned[h.spawned.length - 1];
+    assert.ok(reviewSpawn.proc.stdin.written.includes('Review the current changes'), '/review sends the steer prompt');
+    reviewSpawn.proc.exitCode = 0;
+    reviewSpawn.proc.emit('close', 0, null);
+
+    view.msgs.length = 0;
     await view.send({ type: 'send', text: '/effort high' });
     assert.equal(h.configValues.reasoningEffort, 'high', '/effort updates reasoningEffort');
     assert.ok(view.msgs.some((m) => m.type === 'event' && m.event && /effort set to high/.test(m.event.text)), '/effort emits confirmation');

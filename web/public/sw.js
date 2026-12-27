@@ -2,7 +2,7 @@
 
 // Grok Build PWA Service Worker: precaches static shell assets only (strictly
 // excluding `/api/*`) and handles RFC 8291/8292 Web Push notifications.
-const CACHE_NAME = 'grok-build-shell-v0.8.2';
+const CACHE_NAME = 'grok-build-shell-v0.8.3';
 const PRECACHE_URLS = [
   '/',
   '/public/theme.css',

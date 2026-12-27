@@ -19,6 +19,7 @@
   --vscode-focusBorder: #0078d4;
   --vscode-icon-foreground: #cccccc;
   --vscode-toolbar-hoverBackground: rgba(90, 93, 94, 0.31);
+  --vscode-list-hoverBackground: rgba(255, 255, 255, 0.08);
   --vscode-scrollbarSlider-background: rgba(121, 121, 121, 0.4);
   --vscode-keybindingLabel-background: rgba(128, 128, 128, 0.17);
   --vscode-keybindingLabel-border: rgba(128, 128, 128, 0.3);
@@ -45,17 +46,18 @@
   :root {
     color-scheme: light;
     --vscode-editor-background: #ffffff;
-    --vscode-foreground: #3b3b3b;
-    --vscode-descriptionForeground: #717171;
-    --vscode-panel-border: #e5e5e5;
-    --vscode-sideBar-background: #f8f8f8;
-    --vscode-textLink-foreground: #006ab1;
+    --vscode-foreground: #24292f;
+    --vscode-descriptionForeground: #57606a;
+    --vscode-panel-border: #d8dee4;
+    --vscode-sideBar-background: #f6f8fa;
+    --vscode-textLink-foreground: #0969da;
     --vscode-testing-iconPassed: #1a7f37;
     --vscode-testing-iconFailed: #cf222e;
     --vscode-dropdown-background: #ffffff;
-    --vscode-dropdown-border: #cecece;
+    --vscode-dropdown-border: #c4ccd4;
     --vscode-icon-foreground: #424242;
     --vscode-toolbar-hoverBackground: rgba(184, 184, 184, 0.31);
+    --vscode-list-hoverBackground: rgba(0, 0, 0, 0.06);
     --vscode-scrollbarSlider-background: rgba(100, 100, 100, 0.4);
     --vscode-keybindingLabel-background: rgba(128, 128, 128, 0.17);
     --vscode-keybindingLabel-border: rgba(128, 128, 128, 0.3);

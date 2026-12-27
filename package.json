@@ -3,7 +3,7 @@
   "displayName": "Grok Build (private)",
   "description": "Private chat GUI for the Grok Build CLI, using your grok.com subscription.",
   "publisher": "local",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
@@ -262,6 +262,7 @@
   },
   "scripts": {
     "test": "node --test test/*.test.js && node test/smoke.js",
+    "test:e2e": "node test/playwright-audit.js",
     "web": "node web/server.js",
     "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository --skip-license"
   }

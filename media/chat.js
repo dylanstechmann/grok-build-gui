@@ -18,6 +18,8 @@ const fileCtx = $('fileCtx');
 const ctxbar = $('ctxbar');
 const ctxbarfill = $('ctxbarfill');
 const ctxbarlabel = $('ctxbarlabel');
+const nowBar = $('nowBar');
+let currentToolName = '';
 const untrustedBanner = $('untrustedBanner');
 const manageTrustBtn = $('manageTrustBtn');
 
@@ -216,6 +218,27 @@ function effectiveContextInfo(stats) {
   const tok = (stats && stats.lastContextTokens) || 0;
   const pct = cw > 0 && tok > 0 ? (tok / cw) * 100 : null;
   return { cw, tok, pct };
+}
+
+function paintNowBar() {
+  if (!nowBar) return;
+  if (state.summarizing) {
+    nowBar.classList.remove('hidden');
+    nowBar.textContent = 'Summarizing';
+    return;
+  }
+  if (state.busy && currentToolName) {
+    nowBar.classList.remove('hidden');
+    nowBar.textContent = `Running · ${currentToolName}`;
+    return;
+  }
+  if (state.busy) {
+    nowBar.classList.remove('hidden');
+    nowBar.textContent = 'Running';
+    return;
+  }
+  nowBar.classList.add('hidden');
+  nowBar.textContent = '';
 }
 
 function formatStats(stats) {
@@ -1028,10 +1051,14 @@ function renderEvent(ev) {
       break;
     }
     case 'tool_start':
+      currentToolName = String(ev.name || 'tool').replace(/\s+/g, ' ').trim().slice(0, 80) || 'tool';
+      paintNowBar();
       toolCard(ev.id, ev.name, ev.args);
       break;
     case 'tool_end':
+      currentToolName = '';
       finishTool(ev);
+      paintNowBar();
       break;
     case 'result':
       clearWaiting();
@@ -1046,12 +1073,15 @@ function renderEvent(ev) {
       addMeta(ev);
       break;
     case 'turn_error':
+      currentToolName = '';
       clearSendPending();
       lastTurnFailedOrCancelled = true;
       settleInFlightTools('interrupted');
       addError(ev.message, ev.action, ev.retryPrompt);
+      paintNowBar();
       break;
     case 'turn_end':
+      currentToolName = '';
       clearSendPending();
       clearWaiting();
       flushMarkdown();
@@ -1068,6 +1098,7 @@ function renderEvent(ev) {
         settleInFlightTools('interrupted');
         if (!lastTurnFailedOrCancelled) announce('Response finished.');
       }
+      paintNowBar();
       break;
     case 'addNotice':
       clearSendPending();
@@ -1188,6 +1219,13 @@ function autosize() {
 
 // ---- slash-command suggestions (ARIA combobox + listbox) ----
 const DEFAULT_SLASH_COMMANDS = [
+  { cmd: '/plan', aliases: [], desc: 'Plan the work, then carry it out in this turn', needsArg: false },
+  { cmd: '/deep-planning', aliases: ['/deepplan'], desc: 'Inspect carefully, then finish the work in this turn', needsArg: false },
+  { cmd: '/review', aliases: [], desc: 'Review the current work and fix the problems found', needsArg: false },
+  { cmd: '/review-team', aliases: [], desc: 'Review correctness, security, and tests, then fix clear problems', needsArg: false },
+  { cmd: '/boost', aliases: [], desc: 'Keep working until the task is done or truly blocked', needsArg: false },
+  { cmd: '/search', aliases: [], desc: 'Search the workspace in the local code index', needsArg: true },
+  { cmd: '/mcp', aliases: [], desc: 'List MCP servers configured for Grok', needsArg: false },
   { cmd: '/context-window', aliases: [], desc: 'Show context window size and usage', needsArg: false },
   { cmd: '/usage', aliases: ['/cost'], desc: 'Show session token and cost totals', needsArg: false },
   { cmd: '/settings', aliases: ['/config', '/preferences', '/prefs'], desc: 'Open settings panel', needsArg: false },
@@ -1213,6 +1251,7 @@ let slashIndex = -1;
 let slashMenuPointerActive = false;
 let slashPointerResetTimer = null;
 let slashBlurTimer = null;
+let cmdPinned = false;
 
 function markSlashPointerActive() {
   slashMenuPointerActive = true;
@@ -1228,7 +1267,8 @@ function selectSlashCommand(cmd) {
   if (slashPointerResetTimer) { clearTimeout(slashPointerResetTimer); slashPointerResetTimer = null; }
   if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
   inputEl.value = cmd + ' ';
-  hideSlashMenu();
+  if (cmdPinned) updateSlashMenu();
+  else hideSlashMenu({ force: true });
   vscode.setState({ draft: inputEl.value });
   inputEl.focus();
   autosize();
@@ -1244,9 +1284,10 @@ if (inputEl && typeof inputEl.setAttribute === 'function') {
 
 function markSlashActive() {
   if (!slashMenu) return;
+  const filtering = isFilteringSlashInput(inputEl ? inputEl.value : '');
   let activeId = '';
   slashMenu.querySelectorAll('.slash-item').forEach((el, idx) => {
-    const active = idx === slashIndex;
+    const active = filtering && idx === slashIndex;
     el.classList.toggle('active', active);
     el.setAttribute('aria-selected', active ? 'true' : 'false');
     if (active) {
@@ -1255,74 +1296,252 @@ function markSlashActive() {
     }
   });
   if (inputEl && typeof inputEl.setAttribute === 'function') {
-    if (activeId) inputEl.setAttribute('aria-activedescendant', activeId);
+    if (filtering && activeId) inputEl.setAttribute('aria-activedescendant', activeId);
     else if (typeof inputEl.removeAttribute === 'function') inputEl.removeAttribute('aria-activedescendant');
   }
 }
 
 function ensureSlashMenu() {
-  if (slashMenu) return slashMenu;
-  slashMenu = document.createElement('div');
-  slashMenu.id = 'slash-menu';
-  slashMenu.className = 'slash-menu hidden';
-  slashMenu.setAttribute('role', 'listbox');
-  slashMenu.setAttribute('aria-label', 'Slash commands');
-  slashMenu.addEventListener('pointerdown', markSlashPointerActive);
-  slashMenu.addEventListener('mousedown', markSlashPointerActive);
-  slashMenu.addEventListener('touchstart', markSlashPointerActive);
-  document.body.appendChild(slashMenu);
+  if (slashMenu && slashMenu.isConnected !== false) return slashMenu;
+  const existing = typeof document.getElementById === 'function' ? document.getElementById('slash-menu') : null;
+  if (existing) {
+    slashMenu = existing;
+  } else {
+    slashMenu = document.createElement('div');
+    slashMenu.id = 'slash-menu';
+    slashMenu.className = 'slash-menu hidden';
+    slashMenu.setAttribute('role', 'listbox');
+    slashMenu.setAttribute('aria-label', 'Commands and skills');
+    const host = typeof document.getElementById === 'function' ? document.getElementById('workbench') : null;
+    (host || document.body).appendChild(slashMenu);
+  }
+  if (!slashMenu.dataset.wired) {
+    slashMenu.dataset.wired = '1';
+    slashMenu.addEventListener('pointerdown', markSlashPointerActive);
+    slashMenu.addEventListener('mousedown', markSlashPointerActive);
+    slashMenu.addEventListener('touchstart', markSlashPointerActive);
+  }
   return slashMenu;
 }
 
-function hideSlashMenu() {
-  if (slashMenu) slashMenu.classList.add('hidden');
+const CMD_SIZES = ['short', 'fit', 'tall'];
+const STEER_CHIPS = new Set(['/plan', '/deep-planning', '/review', '/review-team', '/boost']);
+const PROXY_HEALTH_URL = 'http://127.0.0.1:8311/healthz';
+const PROXY_START_CMD = 'python3 .agent-tools/semantic-search/embedding-proxy/proxy.py';
+
+function isNarrowViewport() {
+  return typeof window !== 'undefined' && (window.innerWidth || 0) <= 640;
+}
+
+function isFilteringSlashInput(val) {
+  return /^\/\S*$/.test(String(val || ''));
+}
+
+function setCmdControl(el, hidden, disabled) {
+  if (!el) return;
+  if (hidden) el.setAttribute('hidden', '');
+  else if (typeof el.removeAttribute === 'function') el.removeAttribute('hidden');
+  el.disabled = Boolean(disabled);
+}
+
+let activeCmdDragCleanup = null;
+
+function cmdHeightBounds() {
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
+  const minH = 100;
+  const maxH = Math.max(minH + 40, Math.min(500, Math.floor(vh * 0.65)));
+  return { minH, maxH };
+}
+
+function syncResizeHandleAria(heightPx) {
+  const handle = $('cmdResizeHandle');
+  if (!handle) return;
+  const { minH, maxH } = cmdHeightBounds();
+  handle.setAttribute('aria-valuemin', String(minH));
+  handle.setAttribute('aria-valuemax', String(maxH));
+  if (typeof heightPx === 'number' && Number.isFinite(heightPx)) {
+    handle.setAttribute('aria-valuenow', String(Math.max(minH, Math.min(maxH, Math.round(heightPx)))));
+  }
+}
+
+function applyCustomCmdHeight(nextPx) {
+  const menu = ensureSlashMenu();
+  const { minH, maxH } = cmdHeightBounds();
+  const clamped = Math.max(minH, Math.min(maxH, Math.round(nextPx)));
+  menu.dataset.customHeight = '1';
+  menu.style.height = `${clamped}px`;
+  syncResizeHandleAria(clamped);
+  setCmdControl($('cmdShorter'), false, false);
+  setCmdControl($('cmdTaller'), false, false);
+  syncCmdChrome(true, slashMatches.length);
+  return clamped;
+}
+
+function applyCmdSize(size) {
+  const menu = slashMenu || (typeof document.getElementById === 'function' ? document.getElementById('slash-menu') : null);
+  if (!menu) return 'fit';
+  const next = CMD_SIZES.includes(size) ? size : 'fit';
+  menu.dataset.size = next;
+  delete menu.dataset.customHeight;
+  if (menu.style) menu.style.height = '';
+  syncResizeHandleAria(next === 'short' ? 160 : next === 'tall' ? 500 : 260);
+  const open = menu.classList && !menu.classList.contains('hidden');
+  if (open && next === 'tall') {
+    setMcpOpen(false);
+    setCodeOpen(false);
+  }
+  const shorter = $('cmdShorter');
+  const taller = $('cmdTaller');
+  const activeBefore = typeof document !== 'undefined' ? document.activeElement : null;
+  setCmdControl(shorter, !open, !open || next === 'short');
+  setCmdControl(taller, !open, !open || next === 'tall');
+  if (open && activeBefore === shorter && shorter && shorter.disabled) {
+    if (taller && !taller.disabled && typeof taller.focus === 'function') taller.focus();
+    else if ($('cmdToggle') && typeof $('cmdToggle').focus === 'function') $('cmdToggle').focus();
+  } else if (open && activeBefore === taller && taller && taller.disabled) {
+    if (shorter && !shorter.disabled && typeof shorter.focus === 'function') shorter.focus();
+    else if ($('cmdToggle') && typeof $('cmdToggle').focus === 'function') $('cmdToggle').focus();
+  }
+  return next;
+}
+
+function stepCmdSize(dir) {
+  const menu = ensureSlashMenu();
+  const current = CMD_SIZES.includes(menu.dataset.size) ? menu.dataset.size : 'fit';
+  const idx = CMD_SIZES.indexOf(current);
+  const next = CMD_SIZES[Math.max(0, Math.min(CMD_SIZES.length - 1, idx + dir))];
+  applyCmdSize(next);
+  syncCmdChrome(true, slashMatches.length);
+}
+
+function syncCmdChrome(open, matchCount) {
+  const block = $('cmdBlock') || (typeof document.querySelector === 'function' ? document.querySelector('.cmd-block') : null);
+  if (block && block.classList) block.classList.toggle('is-collapsed', !open);
+  const toggle = $('cmdToggle');
+  if (toggle) {
+    const label = open ? 'Hide commands and skills' : 'Show commands and skills';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.title = label;
+  }
+  const handle = $('cmdResizeHandle');
+  if (handle) {
+    if (open) handle.removeAttribute('hidden');
+    else handle.setAttribute('hidden', '');
+  }
+  const summary = $('cmdSummary');
+  if (summary) {
+    const total = allSlashCommands().length;
+    if (!open) {
+      summary.textContent = 'Type / to filter, or click to browse.';
+    } else if (typeof matchCount === 'number' && matchCount !== total) {
+      summary.textContent = `${matchCount} of ${total} commands`;
+    } else {
+      const curSize = slashMenu && slashMenu.dataset.customHeight
+        ? 'custom'
+        : ((slashMenu && slashMenu.dataset.size) || 'fit');
+      summary.textContent = `${total} commands · ${curSize}`;
+    }
+  }
+  if (!open) {
+    setCmdControl($('cmdShorter'), true, true);
+    setCmdControl($('cmdTaller'), true, true);
+  } else if (slashMenu && !slashMenu.dataset.customHeight) {
+    applyCmdSize(slashMenu.dataset.size || 'fit');
+  } else if (slashMenu) {
+    setCmdControl($('cmdShorter'), false, false);
+    setCmdControl($('cmdTaller'), false, false);
+  }
+}
+
+function hideSlashMenu(opts) {
+  const force = Boolean(opts && opts.force);
+  if (cmdPinned && !force) return;
+  if (force) cmdPinned = false;
+  if (slashMenu) {
+    slashMenu.classList.add('hidden');
+    slashMenu.setAttribute('hidden', '');
+  }
   slashMatches = [];
   slashIndex = -1;
   if (inputEl && typeof inputEl.setAttribute === 'function') {
     inputEl.setAttribute('aria-expanded', 'false');
     if (typeof inputEl.removeAttribute === 'function') inputEl.removeAttribute('aria-activedescendant');
   }
+  syncCmdChrome(false);
 }
 
 function allSlashCommands() {
-  if (Array.isArray(state.slashCommands) && state.slashCommands.length) {
-    return state.slashCommands.slice();
-  }
-  const all = DEFAULT_SLASH_COMMANDS.slice();
+  const all = (Array.isArray(state.slashCommands) && state.slashCommands.length)
+    ? state.slashCommands.slice()
+    : DEFAULT_SLASH_COMMANDS.slice();
   if (state.skills && state.skills.length) {
     for (const sk of state.skills) {
-      if (!all.some((c) => c.cmd === sk.cmd)) all.push({ cmd: sk.cmd, aliases: [], desc: sk.desc, needsArg: true });
+      if (sk && sk.cmd && !all.some((c) => c.cmd === sk.cmd)) {
+        all.push({ cmd: sk.cmd, aliases: [], desc: sk.desc || 'Skill', needsArg: false });
+      }
     }
   }
   return all;
 }
 
 function updateSlashMenu() {
-  const val = inputEl.value;
-  if (!val.startsWith('/') || val.includes('\n') || val.includes(' ')) {
-    hideSlashMenu();
+  const val = String(inputEl.value || '');
+  const filtering = isFilteringSlashInput(val);
+  if (!filtering && !cmdPinned) {
+    hideSlashMenu({ force: true });
     return;
   }
-  const q = val.toLowerCase();
-  const matches = allSlashCommands().filter((c) =>
-    c.cmd.startsWith(q) || (c.aliases && c.aliases.some((a) => a.startsWith(q))));
-  if (!matches.length) { hideSlashMenu(); return; }
+  const q = filtering ? val.toLowerCase() : '';
+  const rankMatch = (c) => {
+    if (c.cmd === q) return 0;
+    if (Array.isArray(c.aliases) && c.aliases.includes(q)) return 1;
+    if (c.cmd.startsWith(q)) return 2;
+    return 3;
+  };
+  const matches = filtering
+    ? allSlashCommands()
+      .filter((c) => c.cmd.startsWith(q) || (c.aliases && c.aliases.some((a) => a.startsWith(q))))
+      .sort((a, b) => rankMatch(a) - rankMatch(b))
+    : allSlashCommands();
+  if (!matches.length && !cmdPinned) {
+    hideSlashMenu({ force: true });
+    return;
+  }
   if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
   const menu = ensureSlashMenu();
-  menu.innerHTML = matches.map((c, idx) =>
-    `<div id="slash-opt-${idx}" class="slash-item" role="option" aria-selected="false" data-cmd="${esc(c.cmd)}"><span class="slash-cmd">${esc(c.cmd)}</span><span class="slash-desc">${esc(c.desc)}</span></div>`
-  ).join('');
-  menu.classList.remove('hidden');
-  if (inputEl && typeof inputEl.setAttribute === 'function') {
-    inputEl.setAttribute('aria-expanded', 'true');
+  const wasHidden = menu.classList.contains('hidden');
+  if (wasHidden && isNarrowViewport()) {
+    setMcpOpen(false);
+    setCodeOpen(false);
   }
-  const rect = inputEl.getBoundingClientRect();
-  const maxLeft = Math.max(8, (window.innerWidth || 320) - 270);
-  menu.style.left = `${Math.min(Math.max(8, rect.left), maxLeft)}px`;
-  menu.style.bottom = `${Math.max(8, (window.innerHeight || 600) - rect.top + 4)}px`;
+  menu.style.left = '';
+  menu.style.bottom = '';
+  menu.style.top = '';
+  menu.style.right = '';
+  menu.style.position = '';
+  menu.style.width = '';
+  menu.style.maxHeight = '';
+  if (!matches.length) {
+    menu.innerHTML = '<div class="slash-empty">No matching commands.</div>';
+  } else {
+    menu.innerHTML = matches.map((c, idx) => {
+      const aliases = Array.isArray(c.aliases) ? c.aliases.filter(Boolean) : [];
+      const aliasHtml = aliases.length ? `<span class="slash-alias">${esc(aliases.join('  '))}</span>` : '';
+      return `<button type="button" id="slash-opt-${idx}" class="slash-item" role="option" aria-selected="false" data-cmd="${esc(c.cmd)}"><span class="slash-title"><span class="slash-cmd">${esc(c.cmd)}</span>${aliasHtml}</span><span class="slash-desc">${esc(c.desc)}</span></button>`;
+    }).join('');
+  }
+  menu.classList.remove('hidden');
+  menu.removeAttribute('hidden');
+  if (inputEl && typeof inputEl.setAttribute === 'function') {
+    inputEl.setAttribute('aria-expanded', filtering ? 'true' : 'false');
+    if (!filtering && typeof inputEl.removeAttribute === 'function') {
+      inputEl.removeAttribute('aria-activedescendant');
+    }
+  }
   slashMatches = matches;
-  slashIndex = matches.length ? 0 : -1;
+  slashIndex = filtering && matches.length ? 0 : -1;
   markSlashActive();
+  syncCmdChrome(true, matches.length);
   menu.querySelectorAll('.slash-item').forEach((el) => {
     el.addEventListener('pointerdown', markSlashPointerActive);
     el.addEventListener('mousedown', (e) => {
@@ -1337,6 +1556,94 @@ function updateSlashMenu() {
     });
   });
 }
+
+function wireCmdResizeHandle() {
+  const handle = $('cmdResizeHandle');
+  if (!handle || handle.dataset.wired) return;
+  handle.dataset.wired = '1';
+
+  const finishActiveDrag = () => {
+    if (activeCmdDragCleanup) {
+      const fn = activeCmdDragCleanup;
+      activeCmdDragCleanup = null;
+      fn();
+    }
+  };
+
+  const startDrag = (e) => {
+    finishActiveDrag();
+    const menu = ensureSlashMenu();
+    const rectH = typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect().height : 0;
+    const parsedH = parseInt(menu.style && menu.style.height, 10) || 0;
+    const startH = parsedH || rectH || 260;
+    const startY = e && typeof e.clientY === 'number' ? e.clientY : 0;
+    const pointerId = e && e.pointerId;
+    if (pointerId !== undefined && typeof handle.setPointerCapture === 'function') {
+      try { handle.setPointerCapture(pointerId); } catch (_) { /* ignore */ }
+    }
+    handle.classList.add('dragging');
+    const onMove = (ev) => {
+      const y = ev && ev.touches && ev.touches[0]
+        ? ev.touches[0].clientY
+        : (ev && typeof ev.clientY === 'number' ? ev.clientY : startY);
+      // Handle sits at the top of #cmdBlock: dragging upward (smaller Y) grows the drawer.
+      applyCustomCmdHeight(startH + (startY - y));
+    };
+    const onEnd = () => {
+      finishActiveDrag();
+    };
+    activeCmdDragCleanup = () => {
+      handle.classList.remove('dragging');
+      if (pointerId !== undefined && typeof handle.releasePointerCapture === 'function') {
+        try { handle.releasePointerCapture(pointerId); } catch (_) { /* ignore */ }
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onEnd);
+        window.removeEventListener('blur', onEnd);
+      }
+    };
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onEnd);
+      window.addEventListener('blur', onEnd);
+    }
+  };
+  handle.addEventListener('pointerdown', (e) => {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    startDrag(e);
+  });
+  handle.addEventListener('keydown', (e) => {
+    if (!e) return;
+    const menu = ensureSlashMenu();
+    if (menu.classList.contains('hidden')) return;
+    const rectH = typeof menu.getBoundingClientRect === 'function' ? menu.getBoundingClientRect().height : 0;
+    const parsedH = parseInt(menu.style && menu.style.height, 10) || 0;
+    const curH = parsedH || rectH || 260;
+    if (e.key === 'ArrowUp') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      applyCustomCmdHeight(curH + 24);
+    } else if (e.key === 'ArrowDown') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      applyCustomCmdHeight(curH - 24);
+    } else if (e.key === 'Home') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      applyCmdSize('short');
+      syncCmdChrome(true, slashMatches.length);
+    } else if (e.key === 'End') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      applyCmdSize('tall');
+      syncCmdChrome(true, slashMatches.length);
+    }
+  });
+}
+wireCmdResizeHandle();
 
 function renderQueue() {
   const row = $('queueRow');
@@ -1455,7 +1762,7 @@ function handleEscapeKey(e) {
   } else if (slashMenu && !slashMenu.classList.contains('hidden')) {
     e._escapeHandled = true;
     e.preventDefault();
-    hideSlashMenu();
+    hideSlashMenu({ force: true });
   } else if (state.busy || state.summarizing) {
     e._escapeHandled = true;
     e.preventDefault();
@@ -1469,6 +1776,399 @@ if (typeof document.addEventListener === 'function') {
 
 sendBtn.addEventListener('click', sendPrompt);
 stopBtn.addEventListener('click', () => post({ type: 'stop' }));
+function safeMcpName(name) {
+  return /^[A-Za-z0-9][A-Za-z0-9._:-]{0,80}$/.test(String(name || '')) ? String(name) : '';
+}
+
+function mcpIsOpen() {
+  const toggle = $('mcpToggle');
+  if (toggle) return toggle.getAttribute('aria-expanded') === 'true';
+  const list = $('mcpList');
+  return Boolean(list && list.getAttribute('hidden') == null);
+}
+
+function releaseTallList() {
+  if (slashMenu && !slashMenu.classList.contains('hidden') && slashMenu.dataset.size === 'tall') {
+    applyCmdSize('fit');
+    syncCmdChrome(true, slashMatches.length);
+  }
+}
+
+let mcpHasItems = false;
+let mcpSavedSnapshot = '';
+let mcpSaving = false;
+
+function syncMcpListVisibility(open) {
+  const list = $('mcpList');
+  const empty = $('mcpEmpty');
+  if (empty) {
+    if (open && !mcpHasItems && empty.textContent) empty.removeAttribute('hidden');
+    else empty.setAttribute('hidden', '');
+  }
+  if (list) {
+    if (open && (mcpHasItems || !empty)) list.removeAttribute('hidden');
+    else list.setAttribute('hidden', '');
+  }
+}
+
+function setMcpOpen(open) {
+  if (open) {
+    if (isNarrowViewport()) {
+      hideSlashMenu({ force: true });
+      setCodeOpen(false);
+    } else {
+      releaseTallList();
+    }
+  }
+  const block = typeof document.querySelector === 'function' ? document.querySelector('.mcp-block') : null;
+  if (block && block.classList) block.classList.toggle('is-collapsed', !open);
+  const toggle = $('mcpToggle');
+  if (toggle) {
+    const label = open ? 'Hide MCP servers' : 'Show MCP servers';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.title = label;
+  }
+  const btn = $('mcpBtn');
+  if (btn) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-controls', 'mcpList');
+    if (btn.classList) btn.classList.toggle('active', Boolean(open));
+  }
+  syncMcpListVisibility(Boolean(open));
+}
+
+function mcpSelectionFromDom() {
+  const local = {};
+  const box = $('mcpList');
+  if (!box || typeof box.querySelectorAll !== 'function') return local;
+  box.querySelectorAll('.mcp-switch').forEach((toggle) => {
+    const name = toggle.getAttribute('data-server');
+    if (!safeMcpName(name) || toggle.disabled) return;
+    local[name] = Boolean(toggle.checked);
+  });
+  return local;
+}
+
+function updateMcpSummaryFromDom(dirty) {
+  const summary = $('mcpSummary');
+  const box = $('mcpList');
+  if (!summary || !box || typeof box.querySelectorAll !== 'function') return;
+  const toggles = Array.from(box.querySelectorAll('.mcp-switch'));
+  if (!toggles.length) return;
+  const enabled = toggles.filter((t) => Boolean(t.checked)).length;
+  const off = toggles.length - enabled;
+  summary.textContent = dirty ? `${enabled} on · ${off} off · unsaved` : `${enabled} on · ${off} off`;
+}
+
+function markMcpDirty() {
+  const btn = $('mcpSave');
+  const dirty = JSON.stringify(mcpSelectionFromDom()) !== mcpSavedSnapshot;
+  if (mcpHasItems) updateMcpSummaryFromDom(dirty);
+  if (!btn) return;
+  btn.disabled = mcpSaving || !dirty;
+  btn.textContent = mcpSaving ? 'Saving…' : (dirty ? 'Save *' : 'Save');
+}
+
+function renderMcpServers(servers, errorText) {
+  mcpSaving = false;
+  const box = $('mcpList');
+  const emptyEl = $('mcpEmpty');
+  const summary = $('mcpSummary');
+  if (!box) return;
+  box.textContent = '';
+  const items = Array.isArray(servers) ? servers : [];
+  mcpHasItems = items.length > 0;
+  const enabled = items.filter((item) => item && !item.disabled).length;
+  if (summary) {
+    summary.textContent = items.length
+      ? `${enabled} on · ${items.length - enabled} off`
+      : (errorText || 'No servers');
+  }
+  if (!items.length) {
+    const msg = errorText || 'No MCP servers are configured.';
+    if (emptyEl) {
+      emptyEl.textContent = msg;
+    } else {
+      const empty = document.createElement('p');
+      empty.className = 'muted mcp-empty';
+      empty.textContent = msg;
+      box.appendChild(empty);
+    }
+    syncMcpListVisibility(mcpIsOpen());
+    mcpSavedSnapshot = JSON.stringify(mcpSelectionFromDom());
+    markMcpDirty();
+    return;
+  }
+  if (emptyEl) emptyEl.textContent = '';
+  items.forEach((item) => {
+    const name = String(item.name || 'server');
+    const safe = safeMcpName(name);
+    const disabled = Boolean(item.disabled) || !safe;
+    const kind = item.kind === 'http' ? 'http' : 'stdio';
+    const row = document.createElement('div');
+    row.className = 'mcp-row';
+    row.setAttribute('role', 'listitem');
+    const switchWrap = document.createElement('label');
+    switchWrap.className = 'mcp-switch-wrap';
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.className = 'mcp-switch';
+    toggle.checked = Boolean(safe) && !item.disabled;
+    toggle.disabled = !safe;
+    toggle.setAttribute('data-server', safe || name);
+    toggle.setAttribute('aria-label', `Enable ${name} MCP server`);
+    switchWrap.appendChild(toggle);
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `mcp-namebtn${disabled ? ' is-off' : ''}`;
+    button.disabled = disabled;
+    if (safe) button.title = `Ask Grok to use ${safe}`;
+    button.addEventListener('click', () => {
+      if (button.disabled || !toggle.checked || !safe) return;
+      const draft = `Use the ${safe} MCP server. `;
+      const cur = String(inputEl.value || '');
+      inputEl.value = cur.trim() ? `${cur.replace(/\s*$/, '')}\n${draft}` : draft;
+      autosize();
+      vscode.setState({ draft: inputEl.value });
+      if (!hasOpenModalDialog()) inputEl.focus();
+    });
+    const dot = document.createElement('span');
+    dot.className = `mcp-dot${disabled ? ' off' : ' on'}`;
+    dot.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.className = 'mcp-name';
+    label.textContent = name;
+    const meta = document.createElement('span');
+    meta.className = 'mcp-kind';
+    meta.textContent = item.disabled ? `${kind} · disabled` : kind;
+    toggle.addEventListener('change', () => {
+      const on = Boolean(toggle.checked);
+      button.disabled = !on || !safe;
+      button.classList.toggle('is-off', !on);
+      dot.className = `mcp-dot${on ? ' on' : ' off'}`;
+      meta.textContent = on ? kind : `${kind} · disabled`;
+      markMcpDirty();
+    });
+    button.appendChild(dot);
+    button.appendChild(label);
+    row.appendChild(switchWrap);
+    row.appendChild(button);
+    row.appendChild(meta);
+    box.appendChild(row);
+  });
+  syncMcpListVisibility(mcpIsOpen());
+  mcpSavedSnapshot = JSON.stringify(mcpSelectionFromDom());
+  markMcpDirty();
+}
+
+function sendDirectCommand(text) {
+  if (!text) return;
+  if (state.busy || sendPending) {
+    queuedPrompts.push(text);
+    renderQueue();
+    return;
+  }
+  post({ type: 'send', text });
+}
+
+function sendChipCommand(cmd) {
+  if (!cmd) return;
+  if (cmd === '/skills') {
+    cmdPinned = true;
+    updateSlashMenu();
+    if (inputEl && typeof inputEl.focus === 'function') inputEl.focus();
+    return;
+  }
+  if (STEER_CHIPS.has(cmd)) {
+    const draft = inputEl ? String(inputEl.value || '').trim() : '';
+    const full = draft ? `${cmd} ${draft}` : cmd;
+    if (state.trusted === false) {
+      addError('Workspace is untrusted. Trust this workspace in VS Code before running Grok Build CLI.', 'trust', full);
+      return;
+    }
+    if (inputEl) {
+      inputEl.value = full;
+      sendPrompt();
+    } else {
+      sendDirectCommand(full);
+    }
+    return;
+  }
+  // Utility commands (/compact, /usage, /context-window) dispatch directly
+  // without wiping or mutating the user's in-progress composer draft.
+  sendDirectCommand(cmd);
+}
+
+function setCodeOpen(open) {
+  if (open) {
+    if (isNarrowViewport()) {
+      hideSlashMenu({ force: true });
+      setMcpOpen(false);
+    } else {
+      releaseTallList();
+    }
+  }
+  const block = $('codeBlock');
+  if (block && block.classList) block.classList.toggle('is-collapsed', !open);
+  const toggle = $('codeToggle');
+  if (toggle) {
+    const label = open ? 'Hide code search' : 'Show code search';
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    toggle.title = label;
+  }
+  const body = $('codeBody');
+  if (body) {
+    if (open) body.removeAttribute('hidden');
+    else body.setAttribute('hidden', '');
+  }
+}
+
+function applyCodeStatus(msg) {
+  const data = msg || {};
+  const summary = $('codeSummary');
+  const text = String(data.summary || 'Code search');
+  if (summary) {
+    summary.textContent = text;
+    summary.title = text;
+  }
+  const proxyUp = Boolean(data.proxyUp);
+  const ready = Boolean(data.ready);
+  const indexing = Boolean(data.indexing);
+  const isKilo = data.source === 'kilo';
+
+  const body = $('codeBody');
+  if (body) {
+    body.textContent = '';
+    const addLine = (str, cls) => {
+      const line = document.createElement('div');
+      line.className = cls ? `code-body-line ${cls}` : 'code-body-line';
+      line.textContent = str;
+      body.appendChild(line);
+    };
+    addLine(text);
+    const metaBits = [];
+    if (data.root) metaBits.push(`Folder: ${data.root}`);
+    if (data.source) {
+      const srcLabel = data.source === 'kilo'
+        ? (data.scope === 'workspace' ? 'Shared Kilo (workspace)' : 'Shared Kilo')
+        : data.source;
+      metaBits.push(`Source: ${srcLabel}`);
+    }
+    if (data.blocks > 0) metaBits.push(`${Number(data.blocks).toLocaleString()} blocks`);
+    if (data.indexedAt) metaBits.push(`Updated: ${data.indexedAt}`);
+    if (metaBits.length) addLine(metaBits.join(' · '), 'code-body-meta');
+    if (data.detail) {
+      addLine(String(data.detail), 'code-body-meta');
+    } else if (!proxyUp) {
+      addLine(`Proxy health: ${PROXY_HEALTH_URL} · Start: ${PROXY_START_CMD}`, 'code-body-meta');
+    } else if (!ready) {
+      addLine('Refresh builds an index for this workspace. Opening this view does not index.', 'code-body-meta');
+    }
+  }
+
+  const refresh = $('codeRefresh');
+  if (refresh) {
+    refresh.disabled = !proxyUp || indexing || isKilo;
+    refresh.title = isKilo
+      ? 'Using the shared Kilo index (not rebuilt here).'
+      : (!proxyUp
+        ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) before refreshing.`
+        : (indexing ? 'Indexing is currently running.' : 'Rebuild the workspace code index. This spends embedding money.'));
+  }
+  const search = $('codeSearch');
+  if (search) {
+    search.disabled = !(ready && proxyUp);
+    search.title = !proxyUp
+      ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) to search.`
+      : (!ready ? 'Build or connect an index before searching.' : 'Search the workspace code index');
+  }
+}
+
+function startCodeSearch() {
+  const searchBtn = $('codeSearch');
+  if (searchBtn && searchBtn.disabled) return;
+  if (!inputEl) return;
+  const draft = String(inputEl.value || '').trim();
+  if (!draft) {
+    inputEl.value = '/search ';
+    autosize();
+    if (!hasOpenModalDialog()) inputEl.focus();
+    return;
+  }
+  const text = /^\/search\b/i.test(draft) ? draft : `/search ${draft}`;
+  sendDirectCommand(text);
+}
+
+if (typeof document.querySelectorAll === 'function') {
+  document.querySelectorAll('[data-send]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const text = btn.getAttribute('data-send');
+      if (text) sendChipCommand(text);
+    });
+  });
+}
+const refreshMcp = () => {
+  setMcpOpen(true);
+  post({ type: 'listMcp' });
+};
+if ($('mcpBtn')) {
+  $('mcpBtn').addEventListener('click', () => {
+    if (mcpIsOpen()) setMcpOpen(false);
+    else refreshMcp();
+  });
+}
+if ($('mcpRefresh')) $('mcpRefresh').addEventListener('click', refreshMcp);
+if ($('mcpSave')) {
+  $('mcpSave').addEventListener('click', () => {
+    if (mcpSaving || $('mcpSave').disabled) return;
+    mcpSaving = true;
+    markMcpDirty();
+    post({ type: 'saveMcpSelection', local: mcpSelectionFromDom() });
+  });
+}
+if ($('mcpToggle')) {
+  $('mcpToggle').addEventListener('click', () => {
+    const open = $('mcpToggle').getAttribute('aria-expanded') !== 'true';
+    setMcpOpen(open);
+  });
+}
+if ($('codeToggle')) {
+  $('codeToggle').addEventListener('click', () => {
+    const open = $('codeToggle').getAttribute('aria-expanded') !== 'true';
+    setCodeOpen(open);
+  });
+}
+if ($('codeRefresh')) {
+  $('codeRefresh').addEventListener('click', () => {
+    if ($('codeRefresh').disabled) return;
+    post({ type: 'codeRefresh' });
+  });
+}
+if ($('codeSearch')) $('codeSearch').addEventListener('click', startCodeSearch);
+if ($('cmdToggle')) {
+  $('cmdToggle').addEventListener('click', () => {
+    const open = slashMenu && !slashMenu.classList.contains('hidden');
+    if (open) hideSlashMenu({ force: true });
+    else {
+      cmdPinned = true;
+      updateSlashMenu();
+    }
+  });
+}
+if ($('cmdTaller')) {
+  $('cmdTaller').addEventListener('click', () => {
+    cmdPinned = true;
+    if (!slashMenu || slashMenu.classList.contains('hidden')) updateSlashMenu();
+    stepCmdSize(1);
+  });
+}
+if ($('cmdShorter')) {
+  $('cmdShorter').addEventListener('click', () => {
+    cmdPinned = true;
+    if (!slashMenu || slashMenu.classList.contains('hidden')) updateSlashMenu();
+    stepCmdSize(-1);
+  });
+}
 if ($('newChat')) $('newChat').addEventListener('click', () => post({ type: 'newChat' }));
 if ($('history')) {
   $('history').addEventListener('click', () => {
@@ -1490,11 +2190,13 @@ inputEl.addEventListener('input', () => {
 });
 inputEl.addEventListener('keydown', (e) => {
   const menuOpen = slashMenu && !slashMenu.classList.contains('hidden');
-  if (menuOpen && slashMatches.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab')) {
+  const slashFiltering = isFilteringSlashInput(inputEl.value);
+  if (menuOpen && slashFiltering && slashMatches.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab')) {
     e.preventDefault();
     if (e.key === 'Tab') {
       inputEl.value = slashMatches[Math.max(0, slashIndex)].cmd + ' ';
-      hideSlashMenu();
+      if (cmdPinned) updateSlashMenu();
+      else hideSlashMenu({ force: true });
       autosize();
       vscode.setState({ draft: inputEl.value });
       inputEl.focus();
@@ -1509,14 +2211,15 @@ inputEl.addEventListener('keydown', (e) => {
     // IME-safe enter-to-submit (guard against Japanese/Chinese/Korean composition confirm).
     if (e.isComposing || e.keyCode === 229) return;
     e.preventDefault();
-    if (menuOpen && slashMatches.length) {
+    if (menuOpen && slashFiltering && slashMatches.length) {
       const typed = inputEl.value.trim().toLowerCase();
       const exact = slashMatches.some((c) => c.cmd === typed || (c.aliases && c.aliases.includes(typed)));
       if (!exact) {
         const picked = slashMatches[Math.max(0, slashIndex)];
-        hideSlashMenu();
         if (picked.needsArg) {
           inputEl.value = picked.cmd + ' ';
+          if (cmdPinned) updateSlashMenu();
+          else hideSlashMenu({ force: true });
           autosize();
           vscode.setState({ draft: inputEl.value });
           inputEl.focus();
@@ -1525,7 +2228,7 @@ inputEl.addEventListener('keydown', (e) => {
         inputEl.value = picked.cmd;
       }
     }
-    hideSlashMenu();
+    hideSlashMenu({ force: true });
     sendPrompt();
   } else if (e.key === 'Escape') {
     handleEscapeKey(e);
@@ -1541,6 +2244,8 @@ inputEl.addEventListener('blur', () => {
     if (slashMenuPointerActive) return;
     const active = typeof document !== 'undefined' && document ? document.activeElement : null;
     if (active === inputEl) return;
+    const cmdBlock = $('cmdBlock') || (typeof document !== 'undefined' && typeof document.querySelector === 'function' ? document.querySelector('.cmd-block') : null);
+    if (cmdBlock && active && typeof cmdBlock.contains === 'function' && cmdBlock.contains(active)) return;
     if (slashMenu && active && typeof slashMenu.contains === 'function' && slashMenu.contains(active)) return;
     hideSlashMenu();
   }, 150);
@@ -1560,6 +2265,7 @@ function applyState(next) {
   if (incoming.busy !== undefined) {
     clearSendPending();
   }
+  if (switchedConversation || incoming.busy === false) currentToolName = '';
   if (switchedConversation && queuedPrompts.length) {
     queuedPrompts = [];
     lastTurnFailedOrCancelled = false;
@@ -1607,8 +2313,12 @@ function applyState(next) {
     }
   }
 
+  const hideContext = typeof state.contextWindowTokens === 'number' && state.contextWindowTokens < 0;
   const { cw, tok: ctxTok, pct: rawPct } = effectiveContextInfo(state.sessionStats);
-  if (ctxbar && cw > 0 && state.sessionStats && ctxTok > 0 && rawPct != null) {
+  if (ctxbar && hideContext) {
+    ctxbar.classList.add('hidden');
+    ctxbar.setAttribute('aria-valuenow', '0');
+  } else if (ctxbar && cw > 0 && state.sessionStats && ctxTok > 0 && rawPct != null) {
     const pct = Math.min(100, rawPct);
     ctxbar.classList.remove('hidden');
     ctxbar.title = `Context ~${ctxTok.toLocaleString()} / ${cw.toLocaleString()} tokens (${pct.toFixed(1)}%)`;
@@ -1621,7 +2331,13 @@ function applyState(next) {
   } else if (ctxbar) {
     ctxbar.classList.add('hidden');
     ctxbar.setAttribute('aria-valuenow', '0');
+    if (ctxbarfill) {
+      ctxbarfill.style.width = '0%';
+      ctxbarfill.classList.remove('hot');
+    }
+    if (ctxbarlabel) ctxbarlabel.textContent = '';
   }
+  paintNowBar();
   if (cwdLabel) {
     cwdLabel.textContent = state.cwd ? `cwd ${state.cwd}` : '';
     cwdLabel.title = state.cwd || '';
@@ -1657,6 +2373,8 @@ function applyState(next) {
   }
 
   if (hint) {
+    const activeHint = Boolean(state.summarizing || state.busy || queuedPrompts.length > 0);
+    if (hint.classList) hint.classList.toggle('hint-active', activeHint);
     if (state.summarizing) {
       hint.textContent = 'Summarizing conversation… Esc or Stop to cancel';
     } else if (state.busy) {
@@ -1681,6 +2399,10 @@ function handleIncomingMessage(msg) {
     case 'transcript':
       clearSendPending();
       closeTurn();
+      if (!state.busy) {
+        currentToolName = '';
+        paintNowBar();
+      }
       transcriptEl.innerHTML = '';
       if (!msg.entries || !msg.entries.length) showWelcome();
       else {
@@ -1689,7 +2411,11 @@ function handleIncomingMessage(msg) {
           msg.entries.forEach(renderEvent);
           flushMarkdown();
           flushThinking();
-          if (!state.busy) settleInFlightTools('interrupted');
+          if (!state.busy) {
+            settleInFlightTools('interrupted');
+            currentToolName = '';
+            paintNowBar();
+          }
         } finally {
           replayingTranscript = false;
         }
@@ -1705,19 +2431,27 @@ function handleIncomingMessage(msg) {
           msg.events.forEach(renderEvent);
           flushMarkdown();
           flushThinking();
-          if (!deltaBusy) settleInFlightTools('interrupted');
+          if (!deltaBusy) {
+            settleInFlightTools('interrupted');
+            currentToolName = '';
+            paintNowBar();
+          }
         } finally {
           replayingTranscript = false;
         }
         scrollDown();
       } else if (msg.busy === false) {
         settleInFlightTools('interrupted');
+        currentToolName = '';
+        paintNowBar();
       }
       break;
     }
     case 'clear':
       clearSendPending();
       closeTurn();
+      currentToolName = '';
+      paintNowBar();
       transcriptEl.innerHTML = '';
       lastPrompt = '';
       queuedPrompts = [];
@@ -1727,6 +2461,16 @@ function handleIncomingMessage(msg) {
       break;
     case 'event':
       renderEvent(msg.event);
+      break;
+    case 'mcpServers':
+      renderMcpServers(msg.servers, msg.error);
+      break;
+    case 'mcpSaveResult':
+      mcpSaving = false;
+      markMcpDirty();
+      break;
+    case 'codeStatus':
+      applyCodeStatus(msg);
       break;
     case 'prefill':
       inputEl.value = String(msg.text || '') + (inputEl.value || '');
@@ -1767,4 +2511,5 @@ if (saved && typeof saved.draft === 'string') inputEl.value = saved.draft;
 autosize();
 showWelcome();
 post({ type: 'ready' });
+if ($('mcpList')) post({ type: 'listMcp' });
 if (!hasOpenModalDialog()) inputEl.focus();

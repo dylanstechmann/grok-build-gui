@@ -16,6 +16,8 @@ const {
   buildChildEnv,
   terminalEnv,
   redactSecrets,
+  summarizeMcpList,
+  formatMcpListNotice,
   isSafeCliValue,
   isSafeSessionId,
   parseModelsOutput,
@@ -30,7 +32,13 @@ const {
   createBuiltinRegistry,
   lookupSlashCommand,
   serializeSlashCommandsForUi,
+  buildSteerPrompt,
+  steerEffortOverride,
+  clipSkillText,
+  skillMenuDescription,
 } = require('./lib/slash');
+const semantic = require('./lib/semantic');
+const mcpSelection = require('./lib/mcp-selection');
 const {
   applyContextWindowOverride: applyContextWindowOverridePure,
   computeSessionStats: computeSessionStatsPure,
@@ -114,6 +122,7 @@ const activeHelperProcs = new Set();
 let pendingPrefill = '';
 let activeTurn = null;
 let running = false;
+let preSpawnTurnId = 0;
 let summarizing = false;
 let forking = false;
 let activeSummaryHandle = null;
@@ -121,6 +130,11 @@ let activeSummaryToken = 0;
 let activeTurnId = 0;
 let conversationEpoch = 0;
 let loadHistorySeq = 0;
+let lastMcpServers = null;
+let mcpListSeq = 0;
+let mcpSaveQueue = Promise.resolve();
+let codeStatusSeq = 0;
+let skillRefreshSeq = 0;
 let transcript = [];
 let conversations = [];
 const transcriptCache = new Map();
@@ -251,20 +265,26 @@ function initSlashCommands() {
 }
 
 async function registerSkills() {
-  initSlashCommands();
-  discoveredSkills = await discoverSkillsOnDisk({
-    cwd: workspaceCwd(),
+  const seq = ++skillRefreshSeq;
+  const expectedCwd = workspaceCwd();
+  const expectedTrusted = isWorkspaceTrusted();
+  const skills = await discoverSkillsOnDisk({
+    cwd: expectedCwd,
     homeDir: os.homedir(),
-    trusted: isWorkspaceTrusted(),
+    trusted: expectedTrusted,
     logger: extLogger,
   });
-  for (const skill of discoveredSkills) {
+  if (seq !== skillRefreshSeq || !ctx || workspaceCwd() !== expectedCwd) return;
+  const fresh = createBuiltinRegistry();
+  for (const skill of skills) {
     const cmd = '/' + skill.name;
-    if (isReservedBuiltinCommand(cmd) || slashCommands.has(cmd)) continue;
-    slashCommands.set(cmd, {
+    if (isReservedBuiltinCommand(cmd)) continue;
+    const existing = fresh.get(cmd);
+    if (existing && !existing.steerKind) continue;
+    fresh.set(cmd, {
       command: cmd,
       aliases: [],
-      description: skill.description ? `Skill: ${skill.description}` : 'User skill',
+      description: skillMenuDescription(skill.description),
       handler: 'handleSkillInvoke',
       argsHint: skill.argumentHint,
       needsArg: Boolean(skill.argumentHint),
@@ -273,6 +293,8 @@ async function registerSkills() {
       __skill: skill,
     });
   }
+  slashCommands = fresh;
+  discoveredSkills = skills;
   refreshUi();
 }
 
@@ -958,6 +980,14 @@ async function exportConversationMarkdown(id) {
   vscode.window.showInformationMessage(`Exported conversation to ${file}`);
 }
 
+async function runSteerTurn(kind, rest) {
+  const task = String(rest || '').trim();
+  const prompt = buildSteerPrompt(kind, task);
+  if (!prompt) return;
+  const override = steerEffortOverride(getSetting('reasoningEffort', ''));
+  await runTurn(prompt, `/${kind}${task ? ` ${task}` : ''}`, override ? { effortOverride: override } : undefined);
+}
+
 async function handleSlashCommand(text, opts) {
   if (typeof text !== 'string' || !text.startsWith('/')) return false;
   const parts = text.trim().split(/\s+/);
@@ -1175,6 +1205,34 @@ async function handleSlashCommand(text, opts) {
       const res = await updateConfigSafe('reasoningEffort', wanted);
       refreshUi();
       postChat({ type: 'event', event: { kind: 'addNotice', text: res.ok ? (wanted ? `Reasoning effort set to ${wanted}.` : 'Reasoning effort cleared (CLI default).') : `Failed to update reasoning effort: ${res.error}` } });
+      break;
+    }
+    case 'handleMcp':
+      await publishMcpList(undefined, { emitNotice: true });
+      break;
+    case 'handleSearch': {
+      if (!isWorkspaceTrusted()) {
+        postChat({ type: 'event', event: { kind: 'addNotice', text: 'Trust this workspace before searching code.' } });
+        break;
+      }
+      let found = null;
+      try {
+        found = await semantic.queryIndex(workspaceCwd(), workspaceCwd(), args.join(' ').trim(), { logger: extLogger });
+      } catch (err) {
+        logWarn(`Code search failed: ${(err && err.message) || String(err)}`);
+        found = null;
+      }
+      postChat({ type: 'event', event: { kind: 'addNotice', text: (found && found.notice) || 'Search failed.' } });
+      break;
+    }
+    case 'handlePlan':
+    case 'handleDeepPlanning':
+    case 'handleReview':
+    case 'handleReviewTeam':
+    case 'handleBoost': {
+      if (entry.steerKind) {
+        await runSteerTurn(entry.steerKind, args.join(' '));
+      }
       break;
     }
     case 'handleSkillsList': {
@@ -1476,7 +1534,7 @@ function currentState() {
     streamPartial: getSetting('streamPartial', true) !== false,
     maxHistory: maxHistoryLimit(),
     timestamps: getSetting('timestamps', 'off') || 'off',
-    skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: (sk.description || '').slice(0, 60) })),
+    skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: clipSkillText(sk.description) })),
     slashCommands: serializeSlashCommandsForUi(slashCommands, { webOnly: false }),
     capabilities: { openFile: true, history: true, settingsPanel: true, fileContext: true },
   };
@@ -1549,8 +1607,9 @@ function emitEvent(event) {
 function getWebviewHtml(webview) {
   const nonce = crypto.randomBytes(16).toString('base64');
   const media = vscode.Uri.joinPath(extensionUri, 'media');
-  const cssUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.css'));
-  const jsUri = webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.js'));
+  const v = encodeURIComponent(EXTENSION_VERSION);
+  const cssUri = `${webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.css'))}?v=${v}`;
+  const jsUri = `${webview.asWebviewUri(vscode.Uri.joinPath(media, 'chat.js'))}?v=${v}`;
   const csp = [
     "default-src 'none'",
     `style-src ${webview.cspSource} 'unsafe-inline'`,
@@ -1562,6 +1621,7 @@ function getWebviewHtml(webview) {
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta name="color-scheme" content="light dark" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <link rel="stylesheet" href="${cssUri}" />
@@ -1580,6 +1640,7 @@ function getWebviewHtml(webview) {
         <option value="dontAsk">strict</option>
         <option value="default">ask</option>
       </select>
+      <button id="mcpBtn" type="button" class="icon" aria-expanded="false" aria-controls="mcpList" title="Show or hide MCP servers" aria-label="Show or hide MCP servers">MCP</button>
       <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
       <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
       <button id="settings" type="button" class="icon" title="Settings panel" aria-label="Open settings">⚙</button>
@@ -1589,18 +1650,69 @@ function getWebviewHtml(webview) {
     <span>Workspace is untrusted — Grok Build CLI is disabled until this workspace is trusted.</span>
     <button id="manageTrustBtn" type="button" class="secondary">Manage Trust</button>
   </div>
-  <main id="transcript" class="transcript"></main>
+  <main id="transcript" class="transcript" role="log" aria-label="Conversation"></main>
   <div id="srStatus" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="nowBar" class="now-bar hidden" role="status" aria-live="polite"></div>
+  <section id="workbench" class="workbench" aria-label="Commands, code search, and MCP servers">
+    <div id="cmdDock" class="cmd-dock" role="group" aria-label="Quick commands">
+      <button type="button" class="cmd-chip" data-send="/plan" title="Plan the work, then carry it out in this turn">Plan</button>
+      <button type="button" class="cmd-chip" data-send="/deep-planning" title="Inspect carefully, then finish the work in this turn">Deep</button>
+      <button type="button" class="cmd-chip" data-send="/review" title="Review the current work and fix the problems found">Review</button>
+      <button type="button" class="cmd-chip" data-send="/review-team" title="Review correctness, security, and tests, then fix clear problems">Team</button>
+      <button type="button" class="cmd-chip" data-send="/boost" title="Keep working until the task is done">Boost</button>
+      <button type="button" class="cmd-chip" data-send="/compact" title="Summarize this chat and continue in a fresh session">Compact</button>
+      <button type="button" class="cmd-chip" data-send="/usage" title="Show session token and cost totals">Usage</button>
+      <button type="button" class="cmd-chip" data-send="/context-window" title="Show context window size and usage">Context</button>
+    </div>
+    <div id="cmdBlock" class="cmd-block is-collapsed">
+      <div id="cmdResizeHandle" class="cmd-resize-handle" hidden tabindex="0" role="separator" aria-orientation="horizontal" aria-valuemin="100" aria-valuemax="500" aria-valuenow="260" aria-label="Resize command list" title="Drag or use Up/Down arrows to resize command list"></div>
+      <div class="mcp-head">
+        <button id="cmdToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="slash-menu" title="Show commands and skills">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">Commands</span>
+          <span id="cmdSummary" class="mcp-summary">Type / to filter, or click to browse.</span>
+        </button>
+        <button id="cmdShorter" type="button" class="cmd-chip cmd-size" hidden title="Make the command list shorter" aria-label="Make the command list shorter">Shorter</button>
+        <button id="cmdTaller" type="button" class="cmd-chip cmd-size" hidden title="Make the command list taller" aria-label="Make the command list taller">Taller</button>
+      </div>
+      <div id="slash-menu" class="slash-menu hidden" role="listbox" aria-label="Commands and skills" hidden></div>
+    </div>
+    <div id="codeBlock" class="code-search is-collapsed">
+      <div class="mcp-head">
+        <button id="codeToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="codeBody" title="Show code search">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">Code</span>
+          <span id="codeSummary" class="mcp-summary">Checking the index…</span>
+        </button>
+        <button id="codeRefresh" type="button" class="cmd-chip" title="Rebuild the workspace code index. This spends embedding money.">Refresh</button>
+        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index">Search</button>
+      </div>
+      <div id="codeBody" class="code-body muted" hidden>Refresh builds an index for this workspace. Opening this view does not index.</div>
+    </div>
+    <div class="mcp-block is-collapsed">
+      <div class="mcp-head">
+        <button id="mcpToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="mcpList" title="Show MCP servers">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">MCP</span>
+          <span id="mcpSummary" class="mcp-summary">Loading servers…</span>
+        </button>
+        <button id="mcpRefresh" type="button" class="cmd-chip" title="Refresh MCP servers">Refresh</button>
+        <button id="mcpSave" type="button" class="cmd-chip" title="Save which servers Grok may use" disabled>Save</button>
+      </div>
+      <div id="mcpList" class="mcp-list" role="list" hidden></div>
+      <p id="mcpEmpty" class="muted mcp-empty" hidden></p>
+    </div>
+  </section>
   <footer class="composer">
     <div class="ctxline"><span id="cwdLabel"></span><span id="statsLabel" class="muted"></span><span id="sessionLabel" class="muted"></span><span class="spacer"></span><button id="fileCtx" type="button" class="ctxtoggle" aria-pressed="false" title="Include the active editor file with every message">📎 file</button></div>
     <div id="ctxbar" class="ctxbar hidden" role="progressbar" aria-label="Context window usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Estimated context usage"><div class="ctxbar-track"><div id="ctxbarfill" class="ctxbar-fill"></div></div><span id="ctxbarlabel" class="muted"></span></div>
     <div id="queueRow" class="queue hidden"></div>
     <div class="inputrow">
-      <textarea id="input" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" aria-label="Message Grok" placeholder="Ask Grok…  (Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="input" rows="2" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" aria-label="Message Grok" placeholder="Message…  Enter sends, Shift+Enter for a new line"></textarea>
       <button id="send" type="button" class="send" title="Send">Send</button>
       <button id="stop" type="button" class="stop hidden" title="Stop">Stop</button>
     </div>
-    <div class="hint muted" id="hint">Enter sends · Shift+Enter newline · Ctrl+Alt+G opens chat</div>
+    <div class="hint muted" id="hint">Enter sends · Shift+Enter newline · / opens commands · Ctrl+Alt+G opens chat</div>
   </footer>
   <script nonce="${nonce}" src="${jsUri}"></script>
 </body>
@@ -1624,6 +1736,7 @@ function getSettingsHtml(webview) {
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta name="color-scheme" content="light dark" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <link rel="stylesheet" href="${cssUri}" />
@@ -1913,9 +2026,100 @@ async function applySettingsBatch(entries, source) {
   }
 }
 
+async function publishCodeStatus(source) {
+  const seq = ++codeStatusSeq;
+  const expectedCwd = workspaceCwd();
+  const broadcastStatus = (summary, extra) => {
+    const payload = {
+      type: 'codeStatus',
+      summary,
+      detail: '',
+      root: expectedCwd,
+      source: '',
+      scope: 'folder',
+      blocks: 0,
+      indexedAt: '',
+      indexing: false,
+      proxyUp: false,
+      ready: false,
+      ...(extra || {}),
+    };
+    postChat(payload);
+    if (source && !chatSurfaces.has(source)) postChat(payload, source);
+  };
+  if (!isWorkspaceTrusted()) {
+    broadcastStatus('Trust this workspace to search code.');
+    return;
+  }
+  try {
+    const st = await semantic.describeTarget(expectedCwd, expectedCwd, { logger: extLogger });
+    if (seq !== codeStatusSeq || !ctx || workspaceCwd() !== expectedCwd) return;
+    const indexing = semantic.isIndexing();
+    broadcastStatus(indexing ? 'Indexing… this spends embedding money.' : ((st && st.summary) || 'Code search'), {
+      detail: (st && st.detail) || '',
+      root: (st && st.root) || expectedCwd,
+      source: (st && st.source) || '',
+      scope: (st && st.scope) || 'folder',
+      blocks: Number(st && st.blocks) || 0,
+      indexedAt: (st && st.indexedAt) || '',
+      indexing,
+      proxyUp: Boolean(st && st.proxyUp),
+      ready: Boolean(st && st.ready),
+    });
+  } catch (err) {
+    if (seq !== codeStatusSeq || !ctx || workspaceCwd() !== expectedCwd) return;
+    logWarn(`Code status check failed: ${(err && err.message) || String(err)}`);
+    broadcastStatus('Code search is unavailable.');
+  }
+}
+
+async function handleCodeRefresh(source) {
+  if (!isWorkspaceTrusted()) {
+    postChat({ type: 'event', event: { kind: 'addNotice', text: 'Trust this workspace before building a code index.' } }, source);
+    await publishCodeStatus(source);
+    return;
+  }
+  let started;
+  try {
+    started = await semantic.beginIndex(workspaceCwd(), workspaceCwd(), { logger: extLogger });
+  } catch (err) {
+    logWarn(`Code index start failed: ${(err && err.message) || String(err)}`);
+    postChat({ type: 'event', event: { kind: 'addNotice', text: 'Code index failed.' } }, source);
+    await publishCodeStatus(source);
+    return;
+  }
+  postChat({ type: 'event', event: { kind: 'addNotice', text: (started && started.notice) || 'Code index did not start.' } }, source);
+  await publishCodeStatus(source);
+  if (started && started.promise) {
+    started.promise.then((res) => {
+      const msg = (res && res.notice) || (res && res.ok
+        ? `Code index finished for ${started.name}.`
+        : 'Code index failed.');
+      postChat({ type: 'event', event: { kind: 'addNotice', text: msg } });
+      return publishCodeStatus();
+    }).catch((err) => {
+      logWarn(`Code index promise rejected: ${(err && err.message) || String(err)}`);
+      postChat({ type: 'event', event: { kind: 'addNotice', text: 'Code index failed.' } });
+      return publishCodeStatus();
+    });
+  }
+}
+
 async function handleWebviewMessage(msg, source, kind, opts) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
+    case 'listMcp':
+      await publishMcpList(source);
+      break;
+    case 'codeStatus':
+      await publishCodeStatus(source);
+      break;
+    case 'codeRefresh':
+      await handleCodeRefresh(source);
+      break;
+    case 'saveMcpSelection':
+      await saveMcpSelection(msg, source);
+      break;
     case 'ready':
       ensureDurableHistoryMerged().catch(() => {});
       post({ type: 'state', state: currentState() }, source);
@@ -1926,6 +2130,7 @@ async function handleWebviewMessage(msg, source, kind, opts) {
           postChat({ type: 'prefill', text: pendingPrefill }, source);
           pendingPrefill = '';
         }
+        publishCodeStatus(source).catch(() => {});
       }
       break;
     case 'send':
@@ -2090,25 +2295,46 @@ async function handleWebviewMessage(msg, source, kind, opts) {
 
 function stopChild(detach) {
   const hadSummary = summarizing || Boolean(activeSummaryHandle);
+  const hadPreSpawn = !activeTurn && preSpawnTurnId !== 0;
   cancelActiveSummary();
   const handle = activeTurn;
-  if (detach) {
+  if (detach || hadPreSpawn) {
     activeTurnId++;
+    preSpawnTurnId = 0;
     activeTurn = null;
     running = false;
   }
   if (handle) {
     handle.stop(Boolean(detach));
+  } else if (hadPreSpawn && !detach) {
+    emitEvent({ kind: 'turn_end', cancelled: true, code: null, signal: null });
+    refreshUi();
   } else if (hadSummary && !detach) {
     postChat({ type: 'event', event: { kind: 'addNotice', text: 'Summarization cancelled.' } });
     refreshUi();
   }
 }
 
-async function runTurn(text, displayPrompt) {
+function notifyTurnFinished(summary) {
+  try {
+    if (!summary || summary.cancelled) return;
+    const winState = vscode.window && vscode.window.state;
+    if (!winState || winState.focused !== false) return;
+    const text = summary.failed || summary.turnResultFailed
+      ? 'Grok finished a turn with an error.'
+      : 'Grok finished a turn.';
+    Promise.resolve(vscode.window.showInformationMessage(text, 'Show')).then((choice) => {
+      if (choice !== 'Show') return;
+      Promise.resolve(vscode.commands.executeCommand(`${VIEW_ID}.focus`)).catch(() => {});
+    }).catch(() => {});
+  } catch (_) { /* test doubles may omit this API */ }
+}
+
+async function runTurn(text, displayPrompt, turnOpts) {
   const prompt = String(text || '').trim();
   if (!prompt) return;
   const shownPrompt = displayPrompt != null ? String(displayPrompt) : prompt;
+  const options = turnOpts && typeof turnOpts === 'object' ? turnOpts : {};
 
   if (running) {
     postChat({
@@ -2169,14 +2395,28 @@ async function runTurn(text, displayPrompt) {
       }
     }
   }
+  preSpawnTurnId = turnId;
+  try {
+    const found = await semantic.describeTarget(workspaceCwd(), workspaceCwd(), { hintOnly: true, logger: extLogger });
+    if (found && found.hint) cliPrompt = found.hint + cliPrompt;
+  } catch (err) {
+    logWarn(`Code search hint check failed: ${(err && err.message) || String(err)}`);
+  } finally {
+    if (preSpawnTurnId === turnId) preSpawnTurnId = 0;
+  }
+  if (turnId !== activeTurnId || conversationEpoch !== turnEpoch || !running || !ctx) {
+    return;
+  }
 
   const mode = PERMISSION_MODES.includes(st.mode) ? st.mode : 'bypassPermissions';
   const extras = Array.isArray(getSetting('extraArgs', [])) ? getSetting('extraArgs', []) : [];
   const sid = typeof lastSessionId === 'string' && isSafeSessionId(lastSessionId) ? lastSessionId : null;
+  const configuredEffort = getSetting('reasoningEffort', '');
+  const effortOverride = typeof options.effortOverride === 'string' ? options.effortOverride : '';
   const args = buildTurnArgs({
     mode,
     streamPartial: getSetting('streamPartial', true) !== false,
-    reasoningEffort: getSetting('reasoningEffort', ''),
+    reasoningEffort: effortOverride && REASONING_EFFORTS.includes(effortOverride) ? effortOverride : configuredEffort,
     model: st.model,
     sessionId: sid,
     extraArgs: extras,
@@ -2330,6 +2570,7 @@ async function runTurn(text, displayPrompt) {
       }
 
       emitEvent({ kind: 'turn_end', cancelled: summary.cancelled, code: summary.code, signal: summary.signal });
+      notifyTurnFinished(summary);
       // Unlock UI immediately after updating SESSION_KEY/auth/compactSeed.
       refreshUi();
 
@@ -2361,6 +2602,80 @@ async function runTurn(text, displayPrompt) {
   if (!handle) return;
   activeTurn = handle;
   logInfo(`Spawning turn ${turnId} (pid=${handle.pid || 'n/a'}, model=${st.model || 'default'}, mode=${mode}, extraArgsCount=${extras.length}, resumed=${Boolean(sid)})`);
+}
+
+function saveMcpSelection(msg, source) {
+  if (!isWorkspaceTrusted()) {
+    postChat({ type: 'mcpSaveResult', ok: false }, source);
+    postChat({ type: 'event', event: { kind: 'addNotice', text: 'Trust this workspace before saving MCP servers.' } }, source);
+    return Promise.resolve();
+  }
+  const desired = msg && msg.local;
+  const run = mcpSaveQueue.then(async () => {
+    try {
+      let current = lastMcpServers;
+      if (!Array.isArray(current)) {
+        const listRes = await runCli(['mcp', 'list'], 20000);
+        current = summarizeMcpList(listRes.out);
+        lastMcpServers = current;
+      }
+      const { changes, rejected } = mcpSelection.diffMcpSelection(current, desired);
+      const result = await mcpSelection.applyMcpChanges(changes, (change) =>
+        runCli(['mcp', change.action, change.name], 20000));
+      for (const fail of result.failed) {
+        logWarn(`grok mcp ${fail.action} ${fail.name} failed: ${fail.error}`);
+      }
+      await publishMcpList(undefined, { emitNotice: false });
+      const summaryText = mcpSelection.formatMcpSaveSummary(result, rejected);
+      postChat({ type: 'mcpSaveResult', ok: result.failed.length === 0 }, source);
+      postChat({ type: 'event', event: { kind: 'addNotice', text: summaryText } }, source);
+    } catch (err) {
+      logWarn(`saveMcpSelection failed: ${(err && err.message) || String(err)}`);
+      postChat({ type: 'mcpSaveResult', ok: false }, source);
+      postChat({ type: 'event', event: { kind: 'addNotice', text: 'Could not save MCP servers.' } }, source);
+    }
+  });
+  mcpSaveQueue = run.catch(() => {});
+  return run;
+}
+
+async function publishMcpList(target, opts) {
+  const seq = ++mcpListSeq;
+  const expectedCwd = workspaceCwd();
+  const emitNotice = Boolean(opts && opts.emitNotice);
+  const broadcastServers = (payload) => {
+    postChat(payload);
+    if (target && !chatSurfaces.has(target)) postChat(payload, target);
+  };
+  if (!isWorkspaceTrusted()) {
+    lastMcpServers = null;
+    const msg = 'Trust this workspace to list MCP servers.';
+    broadcastServers({ type: 'mcpServers', servers: [], error: msg });
+    if (emitNotice) {
+      postChat({ type: 'event', event: { kind: 'addNotice', text: msg } }, target);
+    }
+    return;
+  }
+  try {
+    const res = await runCli(['mcp', 'list'], 20000);
+    if (seq !== mcpListSeq || !ctx || workspaceCwd() !== expectedCwd) return;
+    if (!res.ok) {
+      logWarn(`grok mcp list failed (code=${res.code}, signal=${res.signal || 'none'}): ${(res.err || '').trim()}`);
+    }
+    const servers = summarizeMcpList(res.out);
+    lastMcpServers = servers;
+    const noticeText = formatMcpListNotice(res.out, res.ok ? '' : (res.err || 'grok mcp list failed'));
+    broadcastServers({ type: 'mcpServers', servers, error: servers.length ? '' : noticeText });
+    if (emitNotice || !servers.length) {
+      postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
+    }
+  } catch (err) {
+    if (seq !== mcpListSeq || !ctx || workspaceCwd() !== expectedCwd) return;
+    logWarn(`publishMcpList failed: ${(err && err.message) || String(err)}`);
+    const noticeText = formatMcpListNotice('', (err && err.message) || 'grok mcp list failed');
+    broadcastServers({ type: 'mcpServers', servers: [], error: noticeText });
+    postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
+  }
 }
 
 function runCli(args, timeoutMs, stdinText, extraOpts) {
@@ -2820,6 +3135,8 @@ function activate(context) {
         ensureDurableHistoryMerged().catch((err) => logWarn(`History merge on trust failed: ${(err && err.message) || String(err)}`));
       }
       refreshCliInfo().catch((err) => logWarn(`CLI refresh on trust failed: ${(err && err.message) || String(err)}`));
+      publishCodeStatus().catch((err) => logWarn(`Code status refresh on trust failed: ${(err && err.message) || String(err)}`));
+      publishMcpList().catch((err) => logWarn(`MCP refresh on trust failed: ${(err && err.message) || String(err)}`));
       refreshUi();
     }));
   }
@@ -2832,6 +3149,8 @@ function activate(context) {
       if (isWorkspaceTrusted()) {
         registerSkills().catch((err) => logWarn(`Skill discovery on workspace change failed: ${(err && err.message) || String(err)}`));
       }
+      publishCodeStatus().catch((err) => logWarn(`Code status refresh on workspace change failed: ${(err && err.message) || String(err)}`));
+      publishMcpList().catch((err) => logWarn(`MCP refresh on workspace change failed: ${(err && err.message) || String(err)}`));
       refreshUi();
     }));
   }
@@ -2867,6 +3186,7 @@ function deactivate() {
 
   cancelActiveSummary();
   stopChild(true);
+  if (typeof semantic.dispose === 'function') semantic.dispose();
   for (const h of Array.from(activeHelperProcs)) {
     terminateProcess(h.proc, { graceMs: 500, detached: h.detached });
   }
@@ -2874,6 +3194,12 @@ function deactivate() {
 
   // Reset module globals cleanly.
   activeSummaryToken++;
+  preSpawnTurnId = 0;
+  lastMcpServers = null;
+  mcpListSeq++;
+  codeStatusSeq++;
+  skillRefreshSeq++;
+  mcpSaveQueue = Promise.resolve();
   summarizing = false;
   forking = false;
   running = false;

@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { ROOT, waitFor, makeFakeProc, loadExtensionHarness } = require('./helpers');
+const { ROOT, waitFor, makeFakeProc, makeStubSemantic, loadExtensionHarness } = require('./helpers');
 const liveIpc = require(path.join(ROOT, 'lib/live-ipc.js'));
 const { createWebServer } = require(path.join(ROOT, 'web/server.js'));
 
@@ -493,6 +493,7 @@ test('live-ipc: web/server.js enables live IPC only with --trust-workspace and c
     cwd: tmpCwd,
     token: 'web-live-ipc-token-1234',
     trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
     spawn: (bin, args) => {
       const p = makeFakeProc();
       spawned.push({ bin, args, proc: p });
@@ -822,6 +823,7 @@ test('live-ipc: v0.8.2 hardening — symlink refusal, 415/413/400, Last-Event-ID
       homeDir: failHome,
       cwd: failCwd,
       trustWorkspace: true,
+      semantic: makeStubSemantic({ root: failCwd }),
       token: 'fail-live-ipc-token-1234',
       logger: { info() {}, warn() {}, error() {} },
       spawn: () => makeFakeProc(),

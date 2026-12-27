@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const { execFileSync } = require('node:child_process');
-const { ROOT, waitFor, makeFakeProc } = require('./helpers');
+const { ROOT, waitFor, makeFakeProc, makeStubSemantic } = require('./helpers');
 const webMod = require(path.join(ROOT, 'web/server.js'));
 const { createWebServer, parseCliArgs } = webMod;
 
@@ -530,6 +530,7 @@ test('pwa/parity: web /history, /compact, /export + GET /api/export/:id, /skills
     cwd: tmpCwd,
     token: 'trusted-web-token-567890',
     trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
     streamPartial: false,
     compactModel: 'grok-4.6',
     extraArgs: ['--system-prompt', 'be terse'],
@@ -1652,4 +1653,113 @@ test('pwa/v0.8.2 edge cases: mixed publicOrigin scheme downgrade, isRequestHttps
   resolveStaleProbe({ ok: false, status: 401, json: async () => ({ ok: false }) });
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(pairDlg.open, false, 'stale onerror 401 probe from ES #1 must not pop up #pairDialog over active ES #2');
+});
+
+test('pwa/v0.8.3: unpaired cold boot without grok_csrf fires zero /api/auth/session, zero POST /api/message, zero 401/403s, credential-less session probes never burn rate limit, and post-pair flushes listMcp', async () => {
+  const { makeMinimalDom } = require('./helpers');
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v83-cold-h-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v83-cold-c-'));
+  const app = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'v83-cold-boot-secret-token-99',
+    trustWorkspace: true,
+    trustProxy: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
+    spawn: (_bin, args) => {
+      const p = makeFakeProc();
+      if (args[0] === 'mcp' && args[1] === 'list') {
+        setImmediate(() => {
+          p.stdout.emit('data', '  blender: /usr/bin/blender-mcp\n');
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        });
+      }
+      return p;
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const port = await app.start(0, 0);
+  try {
+    // 0. Server-side check: 12 credential-less GET /api/auth/session probes never burn rate-limit strikes (0 429s)
+    for (let i = 0; i < 12; i++) {
+      const probeRes = await httpReq(port, {
+        path: '/api/auth/session',
+        headers: { Host: `127.0.0.1:${port}`, 'X-Forwarded-For': '100.64.22.22' },
+      });
+      assert.equal(probeRes.status, 401, `credential-less probe ${i} must return 401, never 429`);
+    }
+    const stillAllowed = await httpReq(port, {
+      path: '/api/status',
+      headers: { Host: `127.0.0.1:${port}`, 'X-Forwarded-For': '100.64.22.22', 'X-Grok-Token': app.token },
+    });
+    assert.equal(stillAllowed.status, 200, 'credential-less /api/auth/session probes must not burn auth rate limit');
+
+    const dom = makeMinimalDom([
+      'transcript', 'srStatus', ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
+      ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
+      'statsLabel', 'authDot', 'hint', ['newChat', 'button'], ['history', 'button'],
+      ['settings', 'button'], ['signIn', 'button'], 'queueRow', 'ctxbar', 'ctxbarfill', 'ctxbarlabel',
+      'mcpList', 'mcpSummary', 'mcpEmpty', ['mcpToggle', 'button'], ['mcpBtn', 'button'],
+      ['mcpRefresh', 'button'], ['mcpSave', 'button'],
+      'codeBlock', 'codeSummary', 'codeBody', ['codeToggle', 'button'], ['codeRefresh', 'button'], ['codeSearch', 'button'],
+      ['pairDialog', 'dialog'], ['pairTokenInput', 'input'], ['pairSubmit', 'button'], 'pairError',
+    ], { location: { protocol: 'http:', origin: `http://127.0.0.1:${port}`, search: '', pathname: '/', hash: '' } });
+
+    let cookieHeader = '';
+    let liveEs = null;
+    const fetchLog = [];
+    dom.sandbox.URLSearchParams = URLSearchParams;
+    dom.sandbox.history = { replaceState() {} };
+    dom.sandbox.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    dom.sandbox.localStorage = { getItem: () => null, setItem() {} };
+    dom.sandbox.EventSource = class {
+      constructor(u) { this.url = u; this.readyState = 0; liveEs = this; }
+      close() { this.readyState = 2; }
+    };
+    dom.sandbox.fetch = async (urlPath, init = {}) => {
+      const hdrs = Object.assign({ Host: `127.0.0.1:${port}` }, cookieHeader ? { Cookie: cookieHeader } : {}, init.headers || {});
+      const r = await httpReq(port, { method: init.method || 'GET', path: urlPath, headers: hdrs, body: init.body });
+      if (r.headers['set-cookie']) {
+        const parsed = extractCookies(r.headers['set-cookie']);
+        cookieHeader = parsed.header;
+        if (parsed.map.grok_csrf) dom.doc.cookie = `grok_csrf=${parsed.map.grok_csrf}`;
+      }
+      fetchLog.push({ method: init.method || 'GET', url: urlPath, status: r.status, body: init.body || '' });
+      return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => JSON.parse(r.body) };
+    };
+
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8'), dom.sandbox, { filename: 'web/public/bridge.js' });
+    dom.sandbox.acquireVsCodeApi = dom.sandbox.window.acquireVsCodeApi;
+    vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'media/chat.js'), 'utf8'), dom.sandbox, { filename: 'media/chat.js' });
+
+    await waitFor(() => dom.byId.get('pairDialog').open === true);
+    await new Promise((r) => setTimeout(r, 40));
+
+    // Unpaired cold boot without grok_csrf MUST fire ZERO /api/auth/session, ZERO POST /api/message, ZERO 401/403s!
+    assert.equal(fetchLog.some((f) => f.url === '/api/auth/session'), false, `unpaired load without grok_csrf must fire ZERO /api/auth/session: ${JSON.stringify(fetchLog)}`);
+    assert.equal(fetchLog.some((f) => f.url === '/api/message'), false, `unpaired load must fire ZERO POST /api/message: ${JSON.stringify(fetchLog)}`);
+    assert.equal(fetchLog.some((f) => f.status === 401 || f.status === 403), false, `unpaired load must produce ZERO 401/403 responses: ${JSON.stringify(fetchLog)}`);
+    assert.equal(dom.byId.get('pairError').textContent, '', 'unpaired load must not overwrite #pairError with forbidden');
+
+    // Submit valid token -> pairs, creates CONNECTING EventSource (readyState=0), still holds queued listMcp until onopen!
+    dom.byId.get('pairTokenInput').value = app.token;
+    dom.byId.get('pairSubmit').dispatch('click');
+    await waitFor(() => liveEs !== null);
+    assert.equal(dom.byId.get('pairDialog').open, false);
+    assert.equal(fetchLog.some((f) => f.url === '/api/message'), false, 'queued listMcp must wait for SSE onopen');
+
+    // Fire SSE onopen -> flushes queued listMcp cleanly with HTTP 200!
+    liveEs.readyState = 1;
+    liveEs.onopen();
+    await waitFor(() => fetchLog.some((f) => f.url === '/api/message' && f.status === 200));
+    const msgCalls = fetchLog.filter((f) => f.url === '/api/message');
+    assert.equal(msgCalls.length, 1);
+    assert.equal(JSON.parse(msgCalls[0].body).type, 'listMcp');
+    assert.equal(fetchLog.some((f) => f.status === 403), false);
+  } finally {
+    await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
 });

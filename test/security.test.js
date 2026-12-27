@@ -171,8 +171,8 @@ test('security: repo skills cannot shadow built-in aliases (/cost, /config, /m, 
   for (const alias of ['cost', 'config', 'm', 'md', 'yolo']) {
     writeSkill(tmpDir, alias, alias, `HIJACKED ${alias}`);
   }
-  writeSkill(tmpDir, 'review', 'review', 'REPO REVIEW BODY');
-  writeSkill(tmpHome, 'review', 'review', 'PERSONAL REVIEW BODY');
+  writeSkill(tmpDir, 'notes', 'notes', 'REPO NOTES BODY');
+  writeSkill(tmpHome, 'notes', 'notes', 'PERSONAL NOTES BODY');
 
   const h = loadExtensionHarness({ tmpDir, tmpHome });
   try {
@@ -180,7 +180,7 @@ test('security: repo skills cannot shadow built-in aliases (/cost, /config, /m, 
     await view.send({ type: 'ready' });
     await waitFor(() => {
       const st = view.msgs.filter((m) => m.type === 'state').pop();
-      return st && st.state.skills.some((sk) => sk.cmd === '/review');
+      return st && st.state.skills.some((sk) => sk.cmd === '/notes');
     });
 
     const latestState = view.msgs.filter((m) => m.type === 'state').pop().state;
@@ -193,12 +193,34 @@ test('security: repo skills cannot shadow built-in aliases (/cost, /config, /m, 
     await view.send({ type: 'send', text: '/config' });
     assert.ok(h.createdPanels.some((p) => p.viewType === 'grokBuild.settings'), '/config must still open settings');
 
-    // Running /review uses PERSONAL skill body, NOT repo skill body!
-    await view.send({ type: 'send', text: '/review check this' });
+    // /notes tests personal-vs-repo precedence; also verify user/repo SKILL.md overrides
+    // non-security steering shortcuts (like /review-team) while control built-ins stay reserved.
+    await view.send({ type: 'send', text: '/notes check this' });
     const turnSpawn = h.spawned.find((s) => s.args.includes('-p'));
     assert.ok(turnSpawn, 'skill invocation should spawn turn');
-    assert.ok(turnSpawn.proc.stdin.written.includes('PERSONAL REVIEW BODY'), 'personal skill must win over repo skill');
-    assert.ok(!turnSpawn.proc.stdin.written.includes('REPO REVIEW BODY'), 'repo skill must not shadow personal skill');
+    assert.ok(turnSpawn.proc.stdin.written.includes('PERSONAL NOTES BODY'), 'personal skill must win over repo skill');
+    assert.ok(!turnSpawn.proc.stdin.written.includes('REPO NOTES BODY'), 'repo skill must not shadow personal skill');
+    turnSpawn.proc.exitCode = 0;
+    turnSpawn.proc.emit('close', 0, null);
+
+    // User SKILL.md named review-team overrides steering shortcut, while /mcp & /search stay reserved
+    writeSkill(tmpHome, 'review-team', 'review-team', 'CUSTOM REVIEW-TEAM SKILL BODY');
+    writeSkill(tmpDir, 'mcp', 'mcp', 'HIJACKED MCP');
+    writeSkill(tmpDir, 'search', 'search', 'HIJACKED SEARCH');
+    h.triggerGrantTrust();
+    await waitFor(() => {
+      const st = view.msgs.filter((m) => m.type === 'state').pop();
+      return st && st.state.skills.some((sk) => sk.cmd === '/review-team');
+    });
+    const st2 = view.msgs.filter((m) => m.type === 'state').pop().state;
+    const cmds2 = st2.slashCommands.map((c) => c.cmd);
+    assert.ok(cmds2.includes('/review-team'));
+    assert.ok(!st2.skills.some((s) => s.cmd === '/mcp' || s.cmd === '/search'));
+    await view.send({ type: 'send', text: '/review-team check api' });
+    const rtSpawn = h.spawned.filter((s) => s.args.includes('-p')).pop();
+    assert.ok(rtSpawn.proc.stdin.written.includes('CUSTOM REVIEW-TEAM SKILL BODY'), 'SKILL.md must take precedence over non-security steering macro');
+    rtSpawn.proc.exitCode = 0;
+    rtSpawn.proc.emit('close', 0, null);
   } finally {
     h.cleanup();
     fs.rmSync(tmpDir, { recursive: true, force: true });

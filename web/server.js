@@ -18,6 +18,8 @@ const {
   resolveBinary,
   buildChildEnv,
   redactSecrets,
+  summarizeMcpList,
+  formatMcpListNotice,
   isSafeCliValue,
   isSafeSessionId,
   parseExtraArgs,
@@ -32,7 +34,13 @@ const {
   createBuiltinRegistry,
   lookupSlashCommand,
   serializeSlashCommandsForUi,
+  buildSteerPrompt,
+  steerEffortOverride,
+  clipSkillText,
+  skillMenuDescription,
 } = require('../lib/slash');
+const semanticApi = require('../lib/semantic');
+const mcpSelection = require('../lib/mcp-selection');
 const {
   computeSessionStats,
   buildTranscriptDigest,
@@ -346,7 +354,7 @@ function formatUsage() {
     '  --allowed-hosts <csv>      Additional allowed Host headers (e.g. myhost.tailnet.ts.net)',
     '  --public-origin <csv>      Additional allowed Origin headers (e.g. https://myhost.tailnet.ts.net)',
     '  --allow-simple-browser     Allow VS Code Simple Browser framing (CSP frame-ancestors)',
-    '  --trust-workspace          Enable workspace .grok/skills/, .grok-build-history/, and loopback Live IPC (~/.grok/gui-live/*.json)',
+    '  --trust-workspace          Enable workspace .grok/skills/, .grok-build-history/, local code search/indexing, MCP toggles, and loopback Live IPC (~/.grok/gui-live/*.json)',
     '  --trust-proxy              Trust X-Forwarded-Proto/X-Forwarded-For from loopback reverse proxy',
     '  --compact-model <id>       Model used for /compact and fork summaries',
     '  --max-history <n>          Maximum saved conversations (10-1000, default: 200)',
@@ -601,6 +609,8 @@ function createWebServer(options) {
   const VAPID_FILE = path.join(HOME, '.grok', 'web-push-vapid.json');
   const SUBS_FILE = path.join(HOME, '.grok', 'web-push-subs.json');
   const spawnFn = opts.spawn || defaultSpawn;
+  const semantic = opts.semantic || semanticApi.createSemanticClient({ workspaceRoot: CWD, logger: log });
+  let codeHint = '';
   const headersBase = buildSecurityHeaders({ allowSimpleBrowser });
   const serverBootId = crypto.randomBytes(8).toString('hex');
 
@@ -630,6 +640,8 @@ function createWebServer(options) {
   let defaultModel = '';
   let auth = 'unknown';
   let running = false;
+  let preSpawnTurnId = 0;
+  let shuttingDown = false;
   let summarizing = false;
   let forking = false;
   let activeTurn = null;
@@ -638,6 +650,13 @@ function createWebServer(options) {
   let activeTurnId = 0;
   let conversationEpoch = 0;
   let loadHistorySeq = 0;
+  let lastMcpServers = null;
+  let mcpListSeq = 0;
+  let mcpSaveQueue = Promise.resolve();
+  let codeStatusSeq = 0;
+  let skillRefreshSeq = 0;
+  let lastCodeStatus = null;
+  let codeStatusProbed = false;
   let historyQueue = Promise.resolve();
   const deletedHistoryIds = new Set();
   let eventSeq = 0;
@@ -803,11 +822,13 @@ function createWebServer(options) {
     const fresh = createBuiltinRegistry();
     for (const sk of discoveredSkills) {
       const cmd = '/' + sk.name;
-      if (isReservedBuiltinCommand(cmd) || fresh.has(cmd)) continue;
+      if (isReservedBuiltinCommand(cmd)) continue;
+      const existing = fresh.get(cmd);
+      if (existing && !existing.steerKind) continue;
       fresh.set(cmd, {
         command: cmd,
         aliases: [],
-        description: sk.description ? `Skill: ${sk.description}` : 'User skill',
+        description: skillMenuDescription(sk.description),
         handler: 'handleSkillInvoke',
         argsHint: sk.argumentHint,
         needsArg: Boolean(sk.argumentHint),
@@ -822,13 +843,16 @@ function createWebServer(options) {
   }
 
   async function refreshSkills() {
+    const seq = ++skillRefreshSeq;
     try {
-      discoveredSkills = await discoverSkills({
+      const skills = await discoverSkills({
         cwd: CWD,
         homeDir: HOME,
         trusted: trustWorkspace,
         logger: log,
       });
+      if (seq !== skillRefreshSeq || shuttingDown) return;
+      discoveredSkills = skills;
       rebuildSlashRegistry();
     } catch (err) {
       log.warn(`Skill discovery failed: ${(err && err.message) || String(err)}`);
@@ -858,7 +882,7 @@ function createWebServer(options) {
       trusted: true, // Web server can always run turns; workspace-specific skills/history are gated by trustWorkspace
       workspaceTrusted: trustWorkspace,
       cwd: CWD,
-      skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: (sk.description || '').slice(0, 60) })),
+      skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: clipSkillText(sk.description) })),
       slashCommands: webSlashList,
       capabilities: { openFile: false, history: true, settingsPanel: false, fileContext: false, export: true },
     };
@@ -1097,6 +1121,84 @@ function createWebServer(options) {
 
   function notice(text) {
     recordAndBroadcast({ type: 'event', event: { kind: 'addNotice', text: String(text || '') } });
+  }
+
+  function saveMcpSelection(msg) {
+    if (!trustWorkspace) {
+      broadcastRaw({ type: 'mcpSaveResult', ok: false });
+      notice('Start the web server with --trust-workspace before saving MCP servers.');
+      return Promise.resolve();
+    }
+    const desired = msg && msg.local;
+    const run = mcpSaveQueue.then(async () => {
+      try {
+        let current = lastMcpServers;
+        if (!Array.isArray(current)) {
+          const listRes = await runCliCommand(spawnFn, grokPath(), ['mcp', 'list'], {
+            cwd: CWD,
+            env: grokEnv(),
+            timeoutMs: 20000,
+            activeSet: activeHelperProcs,
+          });
+          current = summarizeMcpList(listRes.out);
+          lastMcpServers = current;
+        }
+        const { changes, rejected } = mcpSelection.diffMcpSelection(current, desired);
+        const result = await mcpSelection.applyMcpChanges(changes, (change) =>
+          runCliCommand(spawnFn, grokPath(), ['mcp', change.action, change.name], {
+            cwd: CWD,
+            env: grokEnv(),
+            timeoutMs: 20000,
+            activeSet: activeHelperProcs,
+          }));
+        for (const fail of result.failed) {
+          log.warn(`grok mcp ${fail.action} ${fail.name} failed: ${fail.error}`);
+        }
+        await publishMcpList({ emitNotice: false });
+        broadcastRaw({ type: 'mcpSaveResult', ok: result.failed.length === 0 });
+        notice(mcpSelection.formatMcpSaveSummary(result, rejected));
+      } catch (err) {
+        log.warn(`saveMcpSelection failed: ${(err && err.message) || String(err)}`);
+        broadcastRaw({ type: 'mcpSaveResult', ok: false });
+        notice('Could not save MCP servers.');
+      }
+    });
+    mcpSaveQueue = run.catch(() => {});
+    return run;
+  }
+
+  function publishMcpList(opts) {
+    const seq = ++mcpListSeq;
+    const emitNotice = Boolean(opts && opts.emitNotice);
+    if (!trustWorkspace) {
+      lastMcpServers = null;
+      const msg = 'Start the web server with --trust-workspace to list MCP servers.';
+      broadcastRaw({ type: 'mcpServers', servers: [], error: msg });
+      if (emitNotice) notice(msg);
+      return Promise.resolve();
+    }
+    return runCliCommand(spawnFn, grokPath(), ['mcp', 'list'], {
+      cwd: CWD,
+      env: grokEnv(),
+      timeoutMs: 20000,
+      activeSet: activeHelperProcs,
+    }).then((res) => {
+      if (seq !== mcpListSeq || shuttingDown) return;
+      if (!res.ok) {
+        log.warn(`grok mcp list failed (code=${res.code}, signal=${res.signal || 'none'}): ${(res.err || '').trim()}`);
+      }
+      const servers = summarizeMcpList(res.out);
+      lastMcpServers = servers;
+      const text = formatMcpListNotice(res.out, res.ok ? '' : (res.err || 'grok mcp list failed'));
+      broadcastRaw({ type: 'mcpServers', servers, error: servers.length ? '' : text });
+      if (emitNotice || !servers.length) notice(text);
+    }).catch((err) => {
+      if (seq !== mcpListSeq || shuttingDown) return;
+      log.warn(`publishMcpList failed: ${(err && err.message) || String(err)}`);
+      const text = formatMcpListNotice('', (err && err.message) || 'grok mcp list failed');
+      broadcastRaw({ type: 'mcpServers', servers: [], error: text });
+      notice(text);
+    });
   }
 
   function pushTranscript(entry) {
@@ -1584,25 +1686,128 @@ function createWebServer(options) {
 
   function stopChild(detach) {
     const hadSummary = summarizing || Boolean(activeSummaryHandle);
+    const hadPreSpawn = !activeTurn && preSpawnTurnId !== 0;
     cancelActiveSummary();
     const handle = activeTurn;
-    if (detach) {
+    if (detach || hadPreSpawn) {
       activeTurnId++;
+      preSpawnTurnId = 0;
       activeTurn = null;
       running = false;
     }
     if (handle) {
       handle.stop(Boolean(detach));
+    } else if (hadPreSpawn && !detach) {
+      emit({ kind: 'turn_end', cancelled: true, code: null, signal: null });
+      broadcastRaw({ type: 'state', state: snapshot() });
     } else if (hadSummary && !detach) {
       notice('Summarization cancelled.');
       broadcastRaw({ type: 'state', state: snapshot() });
     }
   }
 
-  function runTurn(text, displayPrompt) {
+  function refreshCodeHint() {
+    if (shuttingDown) return Promise.resolve();
+    const seq = ++codeStatusSeq;
+    if (!trustWorkspace) {
+      codeHint = '';
+      codeStatusProbed = true;
+      lastCodeStatus = {
+        type: 'codeStatus',
+        summary: 'Start the web server with --trust-workspace to search code.',
+        detail: '',
+        root: CWD,
+        source: '',
+        scope: 'folder',
+        blocks: 0,
+        indexedAt: '',
+        indexing: false,
+        proxyUp: false,
+        ready: false,
+      };
+      broadcastRaw(lastCodeStatus);
+      return Promise.resolve();
+    }
+    return semantic.describeTarget(CWD, CWD, { logger: log }).then((st) => {
+      if (seq !== codeStatusSeq || shuttingDown) return;
+      codeHint = (st && st.hint) || '';
+      codeStatusProbed = true;
+      const indexing = semantic.isIndexing();
+      lastCodeStatus = {
+        type: 'codeStatus',
+        summary: indexing ? 'Indexing… this spends embedding money.' : ((st && st.summary) || 'Code search'),
+        detail: (st && st.detail) || '',
+        root: (st && st.root) || CWD,
+        source: (st && st.source) || '',
+        scope: (st && st.scope) || 'folder',
+        blocks: Number(st && st.blocks) || 0,
+        indexedAt: (st && st.indexedAt) || '',
+        indexing,
+        proxyUp: Boolean(st && st.proxyUp),
+        ready: Boolean(st && st.ready),
+      };
+      broadcastRaw(lastCodeStatus);
+    }).catch((err) => {
+      if (seq !== codeStatusSeq || shuttingDown) return;
+      codeHint = '';
+      codeStatusProbed = true;
+      log.warn(`Code status check failed: ${(err && err.message) || String(err)}`);
+      lastCodeStatus = {
+        type: 'codeStatus',
+        summary: 'Code search is unavailable.',
+        detail: '',
+        root: CWD,
+        source: '',
+        scope: 'folder',
+        blocks: 0,
+        indexedAt: '',
+        indexing: false,
+        proxyUp: false,
+        ready: false,
+      };
+      broadcastRaw(lastCodeStatus);
+    });
+  }
+
+  function handleCodeRefresh() {
+    if (!trustWorkspace) {
+      notice('Start the web server with --trust-workspace before building a code index.');
+      refreshCodeHint();
+      return;
+    }
+    semantic.beginIndex(CWD, CWD, { logger: log }).then((started) => {
+      if (shuttingDown) return;
+      notice((started && started.notice) || 'Code index did not start.');
+      refreshCodeHint();
+      if (started && started.promise) {
+        started.promise.then((res) => {
+          if (shuttingDown) return;
+          const msg = (res && res.notice) || (res && res.ok
+            ? `Code index finished for ${started.name}.`
+            : 'Code index failed.');
+          notice(msg);
+          refreshCodeHint();
+        }).catch((err) => {
+          log.warn(`Code index promise rejected: ${(err && err.message) || String(err)}`);
+          if (shuttingDown) return;
+          notice('Code index failed.');
+          refreshCodeHint();
+        });
+      }
+    }).catch((err) => {
+      log.warn(`Code index start failed: ${(err && err.message) || String(err)}`);
+      if (!shuttingDown) {
+        notice('Code index failed.');
+        refreshCodeHint();
+      }
+    });
+  }
+
+  async function runTurn(text, displayPrompt, turnOpts) {
     const prompt = String(text || '').trim();
     if (!prompt) return;
     const shownPrompt = displayPrompt != null ? String(displayPrompt) : prompt;
+    const options = turnOpts && typeof turnOpts === 'object' ? turnOpts : {};
     if (running) {
       recordAndBroadcast({
         type: 'event',
@@ -1628,12 +1833,32 @@ function createWebServer(options) {
     if (usedCompactSeed) {
       cliPrompt = `Context from earlier in this conversation (summary of prior turns, produced by grok):\n\n${usedCompactSeed}\n\n---\n\nContinue the conversation. The user's next message follows:\n\n${cliPrompt}`;
     }
+    if (trustWorkspace) {
+      preSpawnTurnId = turnId;
+      try {
+        const st = await semantic.describeTarget(CWD, CWD, { hintOnly: true, logger: log });
+        codeHint = (st && st.hint) || '';
+      } catch (err) {
+        codeHint = '';
+        log.warn(`Code search hint check failed: ${(err && err.message) || String(err)}`);
+      } finally {
+        if (preSpawnTurnId === turnId) preSpawnTurnId = 0;
+      }
+      if (turnId !== activeTurnId || conversationEpoch !== turnEpoch || !running || shuttingDown) {
+        return;
+      }
+    } else {
+      codeHint = '';
+    }
+    if (codeHint) cliPrompt = codeHint + cliPrompt;
 
     const sid = session.sessionId && isSafeSessionId(session.sessionId) ? session.sessionId : null;
+    const configuredEffort = config.reasoningEffort;
+    const effortOverride = typeof options.effortOverride === 'string' ? options.effortOverride : '';
     const args = buildTurnArgs({
       mode: config.mode,
       streamPartial: config.streamPartial !== false,
-      reasoningEffort: config.reasoningEffort,
+      reasoningEffort: effortOverride && REASONING_EFFORTS.includes(effortOverride) ? effortOverride : configuredEffort,
       model: effectiveModel,
       sessionId: sid,
       extraArgs: cliExtraArgs,
@@ -1959,6 +2184,40 @@ function createWebServer(options) {
         });
         return { handled: true, clientActionPromise: returnClientAction ? exportPromise : null };
       }
+      case 'handleMcp':
+        publishMcpList({ emitNotice: true });
+        return { handled: true };
+      case 'handleSearch': {
+        if (!trustWorkspace) {
+          notice('Start the web server with --trust-workspace before searching code.');
+          return { handled: true };
+        }
+        const question = args.join(' ').trim();
+        semantic.queryIndex(CWD, CWD, question, { logger: log }).then((res) => {
+          notice((res && res.notice) || 'Search failed.');
+        }).catch((err) => {
+          log.warn(`Code search failed: ${(err && err.message) || String(err)}`);
+          notice('Search failed.');
+        });
+        return { handled: true };
+      }
+      case 'handlePlan':
+      case 'handleDeepPlanning':
+      case 'handleReview':
+      case 'handleReviewTeam':
+      case 'handleBoost': {
+        const kind = entry.steerKind;
+        const task = args.join(' ').trim();
+        const prompt = kind ? buildSteerPrompt(kind, task) : '';
+        if (prompt) {
+          const override = steerEffortOverride(config.reasoningEffort);
+          return {
+            handled: true,
+            workPromise: runTurn(prompt, `/${kind}${task ? ` ${task}` : ''}`, override ? { effortOverride: override } : undefined),
+          };
+        }
+        return { handled: true };
+      }
       case 'handleSkillsList':
         refreshSkills().then(() => {
           broadcastRaw({ type: 'state', state: snapshot() });
@@ -1978,8 +2237,10 @@ function createWebServer(options) {
         if (!skill) return { handled: true };
         const userArgs = args.join(' ');
         const expanded = `${skill.body}\n\n---\nUser request: ${userArgs || '(no arguments given)'}`;
-        runTurn(expanded, `${cmd}${userArgs ? ' ' + userArgs : ''}`);
-        return { handled: true };
+        return {
+          handled: true,
+          workPromise: runTurn(expanded, `${cmd}${userArgs ? ' ' + userArgs : ''}`),
+        };
       }
       default:
         notice(`${entry.command} is not supported in this web GUI.`);
@@ -1990,15 +2251,30 @@ function createWebServer(options) {
   function handleMessage(msg, returnClientAction) {
     if (!msg || typeof msg !== 'object') return null;
     switch (msg.type) {
+      case 'listMcp':
+        publishMcpList();
+        break;
+      case 'codeStatus':
+        refreshCodeHint();
+        break;
+      case 'codeRefresh':
+        handleCodeRefresh();
+        break;
+      case 'saveMcpSelection':
+        saveMcpSelection(msg);
+        break;
       case 'ready':
         // SSE /api/events already pushes initial state + transcript exclusively to
         // the newly connected client. Never broadcast transcript reset to other tabs.
         break;
       case 'send': {
         const slashRes = handleLocalSlash(msg.text, returnClientAction);
-        if (slashRes.handled) return slashRes.clientActionPromise || null;
-        runTurn(msg.text);
-        break;
+        if (slashRes.handled) {
+          if (slashRes.clientActionPromise) return slashRes.clientActionPromise;
+          if (slashRes.workPromise) return slashRes.workPromise.then(() => null);
+          return null;
+        }
+        return runTurn(msg.text).then(() => null);
       }
       case 'stop':
         stopChild(false);
@@ -2390,7 +2666,8 @@ function createWebServer(options) {
       }
       const info = authenticateRequest(req, url, false);
       if (!info.ok) {
-        recordAuthFailure(ip);
+        const suppliedCreds = Boolean(extractExplicitToken(req, url, false) || parseCookies(req.headers.cookie).grok_sid);
+        if (suppliedCreds) recordAuthFailure(ip);
         sendJson(res, 401, { ok: false, error: 'unauthorized' }, { 'Cache-Control': 'no-store' });
         return;
       }
@@ -2434,7 +2711,8 @@ function createWebServer(options) {
       }
       const info = authenticateRequest(req, url, false);
       if (!info.ok) {
-        recordAuthFailure(ip);
+        const suppliedCreds = Boolean(extractExplicitToken(req, url, false) || parseCookies(req.headers.cookie).grok_sid);
+        if (suppliedCreds) recordAuthFailure(ip);
         sendJson(res, 401, { ok: false, error: 'unauthorized' }, { 'Cache-Control': 'no-store' });
         return;
       }
@@ -2521,6 +2799,11 @@ function createWebServer(options) {
       }
 
       clients.set(res, { sid: info.session ? info.session.sid : '' });
+      if (lastCodeStatus) {
+        writeSseFrame(res, `data: ${JSON.stringify(lastCodeStatus)}\n\n`);
+      } else if (!codeStatusProbed) {
+        refreshCodeHint();
+      }
       const cleanupClient = () => clients.delete(res);
       req.on('close', cleanupClient);
       res.on('close', cleanupClient);
@@ -2737,12 +3020,17 @@ function createWebServer(options) {
   let shutdownPromise = null;
   function shutdown() {
     if (shutdownPromise) return shutdownPromise;
+    shuttingDown = true;
+    mcpListSeq++;
+    codeStatusSeq++;
+    skillRefreshSeq++;
     clearInterval(pingInterval);
     cancelActiveSummary();
 
     const procsToDrain = [];
     if (activeTurn && activeTurn.proc) procsToDrain.push(activeTurn.proc);
     stopChild(true);
+    if (semantic && typeof semantic.dispose === 'function') semantic.dispose();
     for (const h of Array.from(activeHelperProcs)) {
       if (h && h.proc) procsToDrain.push(h.proc);
       terminateProcess(h.proc, { graceMs: 500, detached: h.detached });
@@ -2801,6 +3089,7 @@ function createWebServer(options) {
             log.warn(`Web HTTP server error: ${(err && err.message) || String(err)}`);
           });
           boundPort = server.address().port;
+          refreshCodeHint();
           if (!liveIpc) {
             resolve(boundPort);
             return;

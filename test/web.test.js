@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { ROOT, waitFor, makeFakeProc } = require('./helpers');
+const { ROOT, waitFor, makeFakeProc, makeStubSemantic } = require('./helpers');
 const { createWebServer } = require(path.join(ROOT, 'web/server.js'));
 
 function httpReq(port, opts) {
@@ -491,6 +491,7 @@ test('web/server.js: historyQueue + deletedHistoryIds prevent refreshCliInfo res
     homeDir: tmpHome,
     cwd: tmpCwd,
     trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
     token: 'tok-web4-12345678',
     spawn: (bin, args) => {
       const p = makeFakeProc();
@@ -731,6 +732,7 @@ test('web/server.js: loadHistoryEntry synchronizes with historyQueue + loadHisto
     homeDir: tmpHome,
     cwd: tmpCwd,
     trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
     token: 'tok-web5-bulk-1234',
     spawn: () => makeFakeProc(),
   });
@@ -783,6 +785,7 @@ test('web/server.js & extension.js: superseded forkHistory/forkConversation does
     homeDir: tmpHome,
     cwd: tmpCwd,
     trustWorkspace: true,
+    semantic: makeStubSemantic({ root: tmpCwd }),
     token: 'tok-web6-fork-1234',
     logger: { info() {}, warn() {}, error() {} },
     spawn: (_bin, args) => {

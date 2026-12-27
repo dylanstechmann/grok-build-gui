@@ -57,8 +57,10 @@
   let lastReconnectAt = 0;
   const RECONNECT_DEBOUNCE_MS = 500;
   let authReady = false;
+  let sseOpen = false;
   let bootPromise = null;
   let pendingNewChat = initialAction === 'new';
+  const pendingOutbound = [];
   let swRegistration = null;
   let pushEnabled = false;
   let pushSubscribed = false;
@@ -278,9 +280,18 @@
   }
 
   function closeSource() {
+    sseOpen = false;
     if (source) {
       try { source.close(); } catch (_) { /* ignore */ }
       source = null;
+    }
+  }
+
+  function flushPendingOutbound() {
+    if (!authReady || !sseOpen || !pendingOutbound.length) return;
+    const queued = pendingOutbound.splice(0, pendingOutbound.length);
+    for (const msg of queued) {
+      dispatchPostMessage(msg);
     }
   }
 
@@ -298,9 +309,11 @@
     if (source) return;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     const myGen = ++connectGen;
+    sseOpen = false;
     source = new EventSource(authUrl('/api/events'));
     source.onopen = () => {
       if (myGen !== connectGen) return;
+      sseOpen = true;
       reconnectAttempt = 0;
       if (hadConnected && disconnectedNotified) {
         dispatchNotice('Reconnected to local Grok web server.');
@@ -311,6 +324,7 @@
         pendingNewChat = false;
         sendPostMessage({ type: 'newChat' });
       }
+      flushPendingOutbound();
     };
     source.onerror = () => {
       if (myGen !== connectGen) return;
@@ -335,6 +349,7 @@
             if (myGen !== connectGen) return;
             if (res && (res.status === 401 || res.status === 403)) {
               authReady = false;
+              sseOpen = false;
               showPairDialog('Session expired — enter your access token to reconnect.');
             } else {
               scheduleReconnect();
@@ -350,6 +365,10 @@
     };
     source.onmessage = (e) => {
       if (myGen !== connectGen) return;
+      if (!sseOpen) {
+        sseOpen = true;
+        flushPendingOutbound();
+      }
       if (e && typeof e.lastEventId === 'string' && e.lastEventId) {
         lastEventId = e.lastEventId;
       }
@@ -357,6 +376,15 @@
       try { msg = JSON.parse(e.data); } catch (_) { return; }
       deliver(msg);
     };
+    // In standards-compliant browsers EventSource starts CONNECTING (readyState === 0)
+    // and fires onopen once subscribed. For lightweight unit-test stubs that construct
+    // an already-open EventSource without firing onopen, mark open and flush queued calls.
+    if (source.readyState !== 0) {
+      sseOpen = true;
+      Promise.resolve().then(() => {
+        if (myGen === connectGen) flushPendingOutbound();
+      });
+    }
   }
 
   function reconnectNow() {
@@ -371,17 +399,7 @@
     connect();
   }
 
-  async function sendPostMessage(msg) {
-    if (msg && msg.type === 'openExternal' && /^https?:\/\//i.test(msg.href || '')) {
-      window.open(msg.href, '_blank', 'noopener,noreferrer');
-      return;
-    }
-    // SSE `/api/events` handles initial state + transcript sync; skip chat.js's
-    // synchronous boot-time `ready` ping so it never races ahead of cookie/CSRF init.
-    if (msg && msg.type === 'ready') return;
-    if (bootPromise && !authReady) {
-      try { await bootPromise; } catch (_) { /* ignore */ }
-    }
+  async function dispatchPostMessage(msg) {
     try {
       const res = await fetch('/api/message', {
         method: 'POST',
@@ -394,6 +412,7 @@
         const detail = await parseErrorDetail(res, fallback);
         if (res.status === 401 || res.status === 403) {
           authReady = false;
+          sseOpen = false;
           showPairDialog(detail);
         }
         if (msg && msg.type === 'send') {
@@ -419,6 +438,28 @@
         dispatchNotice(detail);
       }
     }
+  }
+
+  async function sendPostMessage(msg) {
+    if (msg && msg.type === 'openExternal' && /^https?:\/\//i.test(msg.href || '')) {
+      window.open(msg.href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    // SSE `/api/events` handles initial state + transcript sync; skip chat.js's
+    // synchronous boot-time `ready` ping so it never races ahead of cookie/CSRF init.
+    if (msg && msg.type === 'ready') return;
+    // Queue outbound messages until authenticated AND subscribed to SSE so cold
+    // unpaired loads fire zero unauthenticated POST /api/message calls (0 403s)
+    // and post-pair probes (like listMcp) arrive after SSE is listening.
+    if (!authReady || !sseOpen) {
+      const type = msg && msg.type;
+      if ((type === 'listMcp' || type === 'codeStatus') && pendingOutbound.some((m) => m && m.type === type)) {
+        return;
+      }
+      if (pendingOutbound.length < 50) pendingOutbound.push(msg);
+      return;
+    }
+    await dispatchPostMessage(msg);
   }
 
   // ---- Service Worker & Web Push ("Enable Alerts") ----
@@ -593,12 +634,14 @@
       initPushUi().catch(() => {});
       return;
     }
-    const existingOk = await probeExistingSession();
-    if (existingOk) {
-      authReady = true;
-      connect();
-      initPushUi().catch(() => {});
-      return;
+    if (readCookie('grok_csrf')) {
+      const existingOk = await probeExistingSession();
+      if (existingOk) {
+        authReady = true;
+        connect();
+        initPushUi().catch(() => {});
+        return;
+      }
     }
     showPairDialog('');
   }

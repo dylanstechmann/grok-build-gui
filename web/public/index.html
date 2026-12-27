@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
+<meta name="color-scheme" content="light dark" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -28,6 +29,7 @@
         <option value="dontAsk">strict</option>
         <option value="default">ask</option>
       </select>
+      <button id="mcpBtn" type="button" class="icon" aria-expanded="false" aria-controls="mcpList" title="Show or hide MCP servers" aria-label="Show or hide MCP servers">MCP</button>
       <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
       <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
       <button id="alertsBtn" type="button" class="icon hidden" title="Enable Alerts" aria-label="Enable Alerts">🔔</button>
@@ -35,14 +37,65 @@
       <button id="settings" type="button" class="icon" title="Settings" aria-label="Settings info">⚙</button>
     </div>
   </header>
-  <main id="transcript" class="transcript"></main>
+  <main id="transcript" class="transcript" role="log" aria-label="Conversation"></main>
   <div id="srStatus" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+  <div id="nowBar" class="now-bar hidden" role="status" aria-live="polite"></div>
+  <section id="workbench" class="workbench" aria-label="Commands, code search, and MCP servers">
+    <div id="cmdDock" class="cmd-dock" role="group" aria-label="Quick commands">
+      <button type="button" class="cmd-chip" data-send="/plan" title="Plan the work, then carry it out in this turn">Plan</button>
+      <button type="button" class="cmd-chip" data-send="/deep-planning" title="Inspect carefully, then finish the work in this turn">Deep</button>
+      <button type="button" class="cmd-chip" data-send="/review" title="Review the current work and fix the problems found">Review</button>
+      <button type="button" class="cmd-chip" data-send="/review-team" title="Review correctness, security, and tests, then fix clear problems">Team</button>
+      <button type="button" class="cmd-chip" data-send="/boost" title="Keep working until the task is done">Boost</button>
+      <button type="button" class="cmd-chip" data-send="/compact" title="Summarize this chat and continue in a fresh session">Compact</button>
+      <button type="button" class="cmd-chip" data-send="/usage" title="Show session token and cost totals">Usage</button>
+      <button type="button" class="cmd-chip" data-send="/context-window" title="Show context window size and usage">Context</button>
+    </div>
+    <div id="cmdBlock" class="cmd-block is-collapsed">
+      <div id="cmdResizeHandle" class="cmd-resize-handle" hidden tabindex="0" role="separator" aria-orientation="horizontal" aria-valuemin="100" aria-valuemax="500" aria-valuenow="260" aria-label="Resize command list" title="Drag or use Up/Down arrows to resize command list"></div>
+      <div class="mcp-head">
+        <button id="cmdToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="slash-menu" title="Show commands and skills">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">Commands</span>
+          <span id="cmdSummary" class="mcp-summary">Type / to filter, or click to browse.</span>
+        </button>
+        <button id="cmdShorter" type="button" class="cmd-chip cmd-size" hidden title="Make the command list shorter" aria-label="Make the command list shorter">Shorter</button>
+        <button id="cmdTaller" type="button" class="cmd-chip cmd-size" hidden title="Make the command list taller" aria-label="Make the command list taller">Taller</button>
+      </div>
+      <div id="slash-menu" class="slash-menu hidden" role="listbox" aria-label="Commands and skills" hidden></div>
+    </div>
+    <div id="codeBlock" class="code-search is-collapsed">
+      <div class="mcp-head">
+        <button id="codeToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="codeBody" title="Show code search">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">Code</span>
+          <span id="codeSummary" class="mcp-summary">Checking the index…</span>
+        </button>
+        <button id="codeRefresh" type="button" class="cmd-chip" title="Rebuild the workspace code index. This spends embedding money.">Refresh</button>
+        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index">Search</button>
+      </div>
+      <div id="codeBody" class="code-body muted" hidden>Refresh builds an index for this workspace. Opening this view does not index.</div>
+    </div>
+    <div class="mcp-block is-collapsed">
+      <div class="mcp-head">
+        <button id="mcpToggle" type="button" class="mcp-toggle" aria-expanded="false" aria-controls="mcpList" title="Show MCP servers">
+          <span class="mcp-chevron" aria-hidden="true"></span>
+          <span class="mcp-label">MCP</span>
+          <span id="mcpSummary" class="mcp-summary">Loading servers…</span>
+        </button>
+        <button id="mcpRefresh" type="button" class="cmd-chip" title="Refresh MCP servers">Refresh</button>
+        <button id="mcpSave" type="button" class="cmd-chip" title="Save which servers Grok may use" disabled>Save</button>
+      </div>
+      <div id="mcpList" class="mcp-list" role="list" hidden></div>
+      <p id="mcpEmpty" class="muted mcp-empty" hidden></p>
+    </div>
+  </section>
   <footer class="composer">
     <div class="ctxline"><span id="cwdLabel"></span><span id="statsLabel" class="muted"></span><span id="sessionLabel" class="muted"></span></div>
     <div id="ctxbar" class="ctxbar hidden" role="progressbar" aria-label="Context window usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Estimated context usage"><div class="ctxbar-track"><div id="ctxbarfill" class="ctxbar-fill"></div></div><span id="ctxbarlabel" class="muted"></span></div>
     <div id="queueRow" class="queue hidden"></div>
     <div class="inputrow">
-      <textarea id="input" rows="1" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" aria-label="Message Grok" placeholder="Ask Grok…  (Enter to send, Shift+Enter for newline)"></textarea>
+      <textarea id="input" rows="2" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" aria-label="Message Grok" placeholder="Message…  Enter sends, Shift+Enter for a new line"></textarea>
       <button id="send" type="button" class="send" title="Send">Send</button>
       <button id="stop" type="button" class="stop hidden" title="Stop">Stop</button>
     </div>
