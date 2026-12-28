@@ -95,8 +95,29 @@ document.querySelectorAll('.tab').forEach((btn) => {
   });
 });
 
+const confirmUnsavedDialog = $('confirm-unsaved-dialog');
+if (confirmUnsavedDialog) {
+  confirmUnsavedDialog.addEventListener('close', () => {
+    const choice = confirmUnsavedDialog.returnValue;
+    confirmUnsavedDialog.returnValue = '';
+    if (choice === 'discard') {
+      setGeneralDirty(false);
+      maxHistoryDirty = false;
+      post({ type: 'closeSettingsPanel' });
+    } else {
+      const backBtn = $('back');
+      if (backBtn && typeof backBtn.focus === 'function') backBtn.focus();
+    }
+  });
+}
+
 if ($('back')) {
   $('back').addEventListener('click', () => {
+    if ((generalDirty || maxHistoryDirty) && confirmUnsavedDialog && typeof confirmUnsavedDialog.showModal === 'function') {
+      confirmUnsavedDialog.returnValue = '';
+      confirmUnsavedDialog.showModal();
+      return;
+    }
     post({ type: 'closeSettingsPanel' });
   });
 }
@@ -106,6 +127,8 @@ if ($('back')) {
   'setting-model', 'setting-mode', 'setting-showthinking', 'setting-exepath',
   'setting-extraargs', 'setting-includefile', 'setting-ctxwindow',
   'setting-compactmodel', 'setting-streampartial', 'setting-effort', 'setting-timestamps',
+  'setting-emb-source', 'setting-emb-kilodb', 'setting-emb-autohint',
+  'setting-emb-limit', 'setting-emb-minscore',
 ].forEach((id) => {
   const el = $(id);
   if (!el) return;
@@ -156,6 +179,17 @@ if ($('setting-save')) {
     if ($('setting-streampartial')) values.streamPartial = $('setting-streampartial').checked;
     if ($('setting-effort')) values.reasoningEffort = $('setting-effort').value;
     if ($('setting-timestamps')) values.timestamps = $('setting-timestamps').value;
+    if ($('setting-emb-source')) values['embeddings.source'] = $('setting-emb-source').value;
+    if ($('setting-emb-kilodb')) values['embeddings.kiloDb'] = $('setting-emb-kilodb').value;
+    if ($('setting-emb-autohint')) values['embeddings.autoHint'] = $('setting-emb-autohint').value;
+    if ($('setting-emb-limit')) {
+      const n = Number($('setting-emb-limit').value);
+      values['embeddings.searchLimit'] = Number.isFinite(n) ? Math.max(1, Math.min(50, Math.floor(n))) : 8;
+    }
+    if ($('setting-emb-minscore')) {
+      const n = Number($('setting-emb-minscore').value);
+      values['embeddings.searchMinScore'] = Number.isFinite(n) ? Math.max(0, Math.min(1, Math.round(n * 1000) / 1000)) : 0.35;
+    }
     // Keep generalDirty true until settingsResult({ ok: true }) confirms persistence.
     lastSaveAnchor = $('setting-save');
     lastSaveTarget = 'general';
@@ -304,12 +338,15 @@ function renderHistory(entries) {
     text.className = 'entry-text';
     const title = document.createElement('strong');
     title.textContent = entryTitle;
+    title.title = entryTitle;
     const meta = document.createElement('span');
     meta.className = 'entry-meta';
     const d = new Date(e.updatedAt);
     const date = isNaN(d.getTime()) ? '' : (dateTimeFmt ? dateTimeFmt.format(d) : d.toLocaleString());
     const preview = e.preview ? ' — ' + String(e.preview) : '';
-    meta.textContent = date + preview;
+    const metaText = date + preview;
+    meta.textContent = metaText;
+    meta.title = metaText;
     text.append(title, meta);
     const actions = document.createElement('div');
     actions.className = 'entry-actions';
@@ -379,10 +416,44 @@ function renderHistory(entries) {
   }
 }
 
+let knownKiloDbs = [];
+
+function populateKiloDbOptions(databases, selectedDb) {
+  const sel = $('setting-emb-kilodb');
+  if (!sel) return;
+  const list = Array.isArray(databases) ? databases : knownKiloDbs;
+  const chosen = generalDirty ? sel.value : String(selectedDb || '');
+  const sig = list.map((d) => `${d.dbName}:${d.blocks}:${d.compatible ? 1 : 0}`).join('|') + '||' + chosen;
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    let html = '<option value="">Auto (folder / workspace)</option>';
+    if (chosen && !list.some((d) => d.dbName === chosen)) {
+      html += `<option value="${esc(chosen)}">${esc(chosen)} (configured)</option>`;
+    }
+    for (const db of list) {
+      const tag = !db.compatible
+        ? ` [${db.reason || `${db.dim || '?'}-dim`}]`
+        : (db.blocks <= 0 ? ' [0 blocks]' : ` (${Number(db.blocks).toLocaleString()} blocks)`);
+      const label = db.collectionName ? `${db.collectionName} — ${db.dbName}` : db.dbName;
+      html += `<option value="${esc(db.dbName)}">${esc(label + tag)}</option>`;
+    }
+    sel.innerHTML = html;
+  }
+  if (sel.value !== chosen) sel.value = chosen;
+}
+
 window.addEventListener('message', (event) => {
   const msg = event.data;
   if (!msg || typeof msg.type !== 'string') return;
   switch (msg.type) {
+    case 'codeStatus': {
+      if (Array.isArray(msg.databases)) {
+        knownKiloDbs = msg.databases.slice();
+        const emb = state.embeddings || {};
+        populateKiloDbOptions(knownKiloDbs, msg.kiloDb !== undefined ? msg.kiloDb : emb.kiloDb);
+      }
+      break;
+    }
     case 'state': {
       const next = msg.state || {};
       state = Object.assign(state, next);
@@ -431,6 +502,12 @@ window.addEventListener('message', (event) => {
         if ($('setting-streampartial')) $('setting-streampartial').checked = next.streamPartial !== false;
         if ($('setting-effort')) $('setting-effort').value = next.reasoningEffort || '';
         if ($('setting-timestamps')) $('setting-timestamps').value = next.timestamps || 'off';
+        const emb = next.embeddings && typeof next.embeddings === 'object' ? next.embeddings : {};
+        if ($('setting-emb-source')) $('setting-emb-source').value = emb.source || 'auto';
+        populateKiloDbOptions(knownKiloDbs, emb.kiloDb || '');
+        if ($('setting-emb-autohint')) $('setting-emb-autohint').value = emb.autoHint || 'first-turn';
+        if ($('setting-emb-limit')) $('setting-emb-limit').value = String(emb.searchLimit != null ? emb.searchLimit : 8);
+        if ($('setting-emb-minscore')) $('setting-emb-minscore').value = String(emb.searchMinScore != null ? emb.searchMinScore : 0.35);
       }
 
       if (!maxHistoryDirty && $('setting-maxhistory') && next.maxHistory) {

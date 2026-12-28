@@ -20,6 +20,7 @@ const {
   formatMcpListNotice,
   isSafeCliValue,
   isSafeSessionId,
+  isSafeExternalUrl,
   parseModelsOutput,
   parseVersionOutput,
   formatExitMessage,
@@ -34,10 +35,12 @@ const {
   serializeSlashCommandsForUi,
   buildSteerPrompt,
   steerEffortOverride,
+  splitSlashInput,
   clipSkillText,
   skillMenuDescription,
 } = require('./lib/slash');
 const semantic = require('./lib/semantic');
+const { createCodeIndexController, normalizeEmbeddingsConfig } = require('./lib/code-index');
 const mcpSelection = require('./lib/mcp-selection');
 const {
   applyContextWindowOverride: applyContextWindowOverridePure,
@@ -97,6 +100,11 @@ const ALLOWED_SETTINGS = [
   'reasoningEffort',
   'maxHistory',
   'timestamps',
+  'embeddings.source',
+  'embeddings.kiloDb',
+  'embeddings.autoHint',
+  'embeddings.searchLimit',
+  'embeddings.searchMinScore',
 ];
 
 // Security-sensitive settings that must never be overridden by workspace .vscode/settings.json.
@@ -105,6 +113,7 @@ const RESTRICTED_SETTINGS = new Set([
   'extraArgs',
   'permissionMode',
   'autoIncludeActiveFile',
+  'embeddings.autoHint',
 ]);
 
 // Machine-scoped settings where Remote/Container settings win over local user settings.
@@ -123,6 +132,8 @@ let pendingPrefill = '';
 let activeTurn = null;
 let running = false;
 let preSpawnTurnId = 0;
+let preSpawnAbort = null;
+let hintSentForSessionId = null;
 let summarizing = false;
 let forking = false;
 let activeSummaryHandle = null;
@@ -133,7 +144,8 @@ let loadHistorySeq = 0;
 let lastMcpServers = null;
 let mcpListSeq = 0;
 let mcpSaveQueue = Promise.resolve();
-let codeStatusSeq = 0;
+let codeIndex = null;
+let cliInitialized = false;
 let skillRefreshSeq = 0;
 let transcript = [];
 let conversations = [];
@@ -253,7 +265,66 @@ function workspaceCwd() {
 }
 
 function resolveBinary() {
-  return resolveBinaryPath(getSetting('executablePath', ''), os.homedir(), process.env);
+  return resolveBinaryPath(getSetting('executablePath', ''), os.homedir(), process.env, undefined, workspaceCwd());
+}
+
+const EMBEDDINGS_SETTING_KEYS = new Set([
+  'embeddings.source',
+  'embeddings.kiloDb',
+  'embeddings.autoHint',
+  'embeddings.searchLimit',
+  'embeddings.searchMinScore',
+]);
+
+function getEmbeddingsConfig() {
+  return normalizeEmbeddingsConfig({
+    source: getSetting('embeddings.source', 'auto'),
+    kiloDb: getSetting('embeddings.kiloDb', ''),
+    autoHint: getSetting('embeddings.autoHint', 'first-turn'),
+    searchLimit: getSetting('embeddings.searchLimit', semantic.QUERY_LIMIT),
+    searchMinScore: getSetting('embeddings.searchMinScore', semantic.QUERY_MIN_SCORE),
+  });
+}
+
+function getCodeIndex() {
+  if (!codeIndex) {
+    codeIndex = createCodeIndexController({
+      getSemantic: () => semantic,
+      getCwd: () => workspaceCwd(),
+      getWorkspaceRoot: () => workspaceCwd(),
+      isTrusted: () => isWorkspaceTrusted(),
+      getConfig: () => getEmbeddingsConfig(),
+      postCodeStatus: (payload, target) => {
+        postChat(payload);
+        if (target && !chatSurfaces.has(target)) postChat(payload, target);
+        for (const webview of settingsSurfaces) {
+          if (webview !== target) {
+            try { webview.postMessage(payload); } catch (_) { /* webview gone */ }
+          }
+        }
+      },
+      postSearchResult: (payload, target) => {
+        postChat(payload, target);
+      },
+      postNotice: (text, target, meta) => {
+        const event = {
+          kind: 'addNotice',
+          text,
+          ...(meta && meta.isSearch ? { isSearch: true, results: Array.isArray(meta.results) ? meta.results : [] } : {}),
+        };
+        postChat({ type: 'event', event }, target);
+      },
+      logger: extLogger,
+    });
+  }
+  return codeIndex;
+}
+
+function ensureCliInitialized() {
+  if (cliInitialized || !isWorkspaceTrusted()) return;
+  cliInitialized = true;
+  registerSkills().catch((err) => logWarn(`Deferred skill discovery failed: ${(err && err.message) || String(err)}`));
+  refreshCliInfo().catch((err) => logWarn(`Deferred CLI check failed: ${(err && err.message) || String(err)}`));
 }
 
 function childEnv() {
@@ -642,6 +713,7 @@ async function loadHistoryEntry(id, opts) {
   transcript = sanitizeTranscriptEvents(entry.transcript || []);
   activeConversationId = entry.id;
   lastSessionId = entry.sessionId || null;
+  hintSentForSessionId = null;
   compactSeed = null;
   lastContextWindow = null;
 
@@ -990,9 +1062,8 @@ async function runSteerTurn(kind, rest) {
 
 async function handleSlashCommand(text, opts) {
   if (typeof text !== 'string' || !text.startsWith('/')) return false;
-  const parts = text.trim().split(/\s+/);
-  const cmd = parts[0].toLowerCase();
-  const args = parts.slice(1);
+  const { cmd, rest, arg1 } = splitSlashInput(text);
+  if (!cmd) return false;
   const entry = lookupSlashCommand(cmd, slashCommands);
   if (!entry) return false;
 
@@ -1026,7 +1097,7 @@ async function handleSlashCommand(text, opts) {
       break;
     }
     case 'handleUsage': {
-      const explicitSid = (args[0] || '').trim();
+      const explicitSid = arg1.trim();
       const targetSid = explicitSid || st.sessionId;
       if (!targetSid) {
         postChat({ type: 'event', event: { kind: 'addNotice', text: 'No session ID available. Start a conversation first.' } });
@@ -1083,7 +1154,7 @@ async function handleSlashCommand(text, opts) {
       });
       break;
     case 'handleTimestamps': {
-      const val = (args[0] || '').trim().toLowerCase();
+      const val = arg1.trim().toLowerCase();
       if (!val || !TIMESTAMP_MODES.includes(val)) {
         postChat({ type: 'event', event: { kind: 'addNotice', text: `Usage: /timestamps <off|minimal|on>. Current: ${getSetting('timestamps', 'off')}.` } });
         break;
@@ -1152,6 +1223,7 @@ async function handleSlashCommand(text, opts) {
         }
         compactSeed = summary;
         lastSessionId = null;
+        hintSentForSessionId = null;
         if (sessionStats) {
           sessionStats = {
             ...sessionStats,
@@ -1175,7 +1247,7 @@ async function handleSlashCommand(text, opts) {
       break;
     }
     case 'handleModel': {
-      const wanted = (args[0] || '').trim();
+      const wanted = arg1.trim();
       if (wanted) {
         if (!isSafeCliValue(wanted)) {
           postChat({ type: 'event', event: { kind: 'addNotice', text: `Invalid model ID: "${wanted}" (cannot start with "-" or contain whitespace).` } });
@@ -1197,7 +1269,7 @@ async function handleSlashCommand(text, opts) {
       await handleWebviewMessage({ type: 'newChat' });
       break;
     case 'handleEffort': {
-      const wanted = (args[0] || '').trim().toLowerCase();
+      const wanted = arg1.trim().toLowerCase();
       if (!REASONING_EFFORTS.includes(wanted)) {
         postChat({ type: 'event', event: { kind: 'addNotice', text: `Usage: /effort <low|medium|high|xhigh> or /effort (clears). Current: ${getSetting('reasoningEffort', '') || 'CLI default'}.` } });
         break;
@@ -1211,18 +1283,7 @@ async function handleSlashCommand(text, opts) {
       await publishMcpList(undefined, { emitNotice: true });
       break;
     case 'handleSearch': {
-      if (!isWorkspaceTrusted()) {
-        postChat({ type: 'event', event: { kind: 'addNotice', text: 'Trust this workspace before searching code.' } });
-        break;
-      }
-      let found = null;
-      try {
-        found = await semantic.queryIndex(workspaceCwd(), workspaceCwd(), args.join(' ').trim(), { logger: extLogger });
-      } catch (err) {
-        logWarn(`Code search failed: ${(err && err.message) || String(err)}`);
-        found = null;
-      }
-      postChat({ type: 'event', event: { kind: 'addNotice', text: (found && found.notice) || 'Search failed.' } });
+      await getCodeIndex().search(rest, { inline: false });
       break;
     }
     case 'handlePlan':
@@ -1231,7 +1292,7 @@ async function handleSlashCommand(text, opts) {
     case 'handleReviewTeam':
     case 'handleBoost': {
       if (entry.steerKind) {
-        await runSteerTurn(entry.steerKind, args.join(' '));
+        await runSteerTurn(entry.steerKind, rest);
       }
       break;
     }
@@ -1247,7 +1308,7 @@ async function handleSlashCommand(text, opts) {
     case 'handleSkillInvoke': {
       const skill = entry.__skill;
       if (!skill) break;
-      const userArgs = args.join(' ');
+      const userArgs = rest;
       const expanded = `${skill.body}\n\n---\nUser request: ${userArgs || '(no arguments given)'}`;
       await runTurn(expanded, `${cmd}${userArgs ? ' ' + userArgs : ''}`);
       break;
@@ -1534,10 +1595,24 @@ function currentState() {
     streamPartial: getSetting('streamPartial', true) !== false,
     maxHistory: maxHistoryLimit(),
     timestamps: getSetting('timestamps', 'off') || 'off',
+    embeddings: getEmbeddingsConfig(),
     skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: clipSkillText(sk.description) })),
     slashCommands: serializeSlashCommandsForUi(slashCommands, { webOnly: false }),
     capabilities: { openFile: true, history: true, settingsPanel: true, fileContext: true },
   };
+}
+
+function flushTranscriptNow() {
+  if (persistTimer) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (ctx) {
+    return Promise.resolve(ctx.workspaceState.update(TRANSCRIPT_KEY, transcript.slice())).catch((err) => {
+      logWarn(`Failed to persist transcript: ${(err && err.message) || String(err)}`);
+    });
+  }
+  return Promise.resolve();
 }
 
 function persistTranscriptSoon() {
@@ -1549,7 +1624,7 @@ function persistTranscriptSoon() {
         logWarn(`Failed to persist transcript: ${(err && err.message) || String(err)}`);
       });
     }
-  }, 800);
+  }, 3000);
   if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
 }
 
@@ -1631,15 +1706,6 @@ function getWebviewHtml(webview) {
   <header class="topbar">
     <div class="brand"><span class="logo" aria-hidden="true">◆</span><h1 class="title">Grok Build</h1><span id="authDot" class="dot" role="img" title="auth" aria-label="Authentication status unknown"></span></div>
     <div class="controls">
-      <select id="modelSelect" title="Model" aria-label="Model"></select>
-      <select id="modeSelect" title="Permission mode" aria-label="Permission mode">
-        <option value="bypassPermissions">tools: auto</option>
-        <option value="acceptEdits">edits: auto</option>
-        <option value="auto">auto-review</option>
-        <option value="plan">plan (read-only)</option>
-        <option value="dontAsk">strict</option>
-        <option value="default">ask</option>
-      </select>
       <button id="mcpBtn" type="button" class="icon" aria-expanded="false" aria-controls="mcpList" title="Show or hide MCP servers" aria-label="Show or hide MCP servers">MCP</button>
       <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
       <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
@@ -1671,6 +1737,7 @@ function getWebviewHtml(webview) {
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">Commands</span>
           <span id="cmdSummary" class="mcp-summary">Type / to filter, or click to browse.</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
         <button id="cmdShorter" type="button" class="cmd-chip cmd-size" hidden title="Make the command list shorter" aria-label="Make the command list shorter">Shorter</button>
         <button id="cmdTaller" type="button" class="cmd-chip cmd-size" hidden title="Make the command list taller" aria-label="Make the command list taller">Taller</button>
@@ -1683,11 +1750,64 @@ function getWebviewHtml(webview) {
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">Code</span>
           <span id="codeSummary" class="mcp-summary">Checking the index…</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
-        <button id="codeRefresh" type="button" class="cmd-chip" title="Rebuild the workspace code index. This spends embedding money.">Refresh</button>
-        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index">Search</button>
+        <button id="codeCheck" type="button" class="cmd-chip" title="Re-check embedding proxy and index status">Check</button>
+        <button id="codeRefresh" type="button" class="cmd-chip" title="Build or re-index this folder locally. This spends embedding money." disabled>Build Index</button>
+        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index" disabled>Search</button>
       </div>
-      <div id="codeBody" class="code-body muted" hidden>Refresh builds an index for this workspace. Opening this view does not index.</div>
+      <div id="codeBody" class="code-body" hidden>
+        <div id="codeStatusText" class="code-body-line">Build Index creates a local index for this folder. Opening this view does not index.</div>
+        <div id="codeMetaLine" class="code-body-line code-body-meta"></div>
+        <div id="codeDetailLine" class="code-body-line code-body-meta hidden"></div>
+        <div id="codeProgressLine" class="code-body-line code-progress hidden" aria-live="polite"></div>
+        <div class="code-section code-proxy-row">
+          <span id="codeProxyInfo" class="code-body-meta">Proxy: checking…</span>
+          <div class="code-btn-group">
+            <button id="codeStartProxy" type="button" class="cmd-chip code-mini-btn" title="Start the local embedding proxy">Start Proxy</button>
+            <button id="codeStopProxy" type="button" class="cmd-chip code-mini-btn" title="Stop the local embedding proxy" disabled>Stop Proxy</button>
+            <button id="codeCopyProxy" type="button" class="cmd-chip code-mini-btn" title="Copy local embedding proxy start command">Copy Cmd</button>
+          </div>
+        </div>
+        <div class="code-section code-grid">
+          <label class="code-field" for="codeSourceSelect">Source
+            <select id="codeSourceSelect" aria-label="Embeddings source">
+              <option value="auto">Auto</option>
+              <option value="kilo">Shared Kilo</option>
+              <option value="local">Local</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="code-field" for="codeKiloDbSelect">Kilo DB
+            <select id="codeKiloDbSelect" aria-label="Kilo LanceDB database">
+              <option value="">Auto (folder / workspace)</option>
+            </select>
+          </label>
+          <label class="code-field" for="codeAutoHintSelect">Prompt hint
+            <select id="codeAutoHintSelect" aria-label="Prompt hint policy">
+              <option value="off">Off</option>
+              <option value="first-turn">First turn</option>
+              <option value="always">Always</option>
+            </select>
+          </label>
+          <label class="code-field code-field-num" for="codeLimitInput">Max results
+            <input id="codeLimitInput" type="number" min="1" max="50" step="1" value="8" aria-label="Max code search results" />
+          </label>
+          <label class="code-field code-field-num" for="codeMinScoreInput">Min score
+            <input id="codeMinScoreInput" type="number" min="0" max="1" step="0.05" value="0.35" aria-label="Minimum similarity score" />
+          </label>
+          <div class="code-field code-field-action">
+            <button id="codeClearLocal" type="button" class="cmd-chip code-mini-btn" title="Delete this folder's local semantic index" disabled>Clear Local Index</button>
+          </div>
+        </div>
+        <div class="code-section code-search-box">
+          <div class="code-search-row">
+            <input id="codeSearchInput" type="text" placeholder="Search code semantically…" aria-label="Semantic code search query" />
+            <button id="codeSearchSubmit" type="button" class="cmd-chip code-mini-btn" disabled>Search</button>
+          </div>
+          <div id="codeSearchResults" class="code-results hidden" role="region" aria-label="Code search results"></div>
+        </div>
+      </div>
     </div>
     <div class="mcp-block is-collapsed">
       <div class="mcp-head">
@@ -1695,6 +1815,7 @@ function getWebviewHtml(webview) {
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">MCP</span>
           <span id="mcpSummary" class="mcp-summary">Loading servers…</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
         <button id="mcpRefresh" type="button" class="cmd-chip" title="Refresh MCP servers">Refresh</button>
         <button id="mcpSave" type="button" class="cmd-chip" title="Save which servers Grok may use" disabled>Save</button>
@@ -1704,6 +1825,17 @@ function getWebviewHtml(webview) {
     </div>
   </section>
   <footer class="composer">
+    <div class="composer-pickers">
+      <select id="modelSelect" title="Model" aria-label="Model"></select>
+      <select id="modeSelect" title="Permission mode" aria-label="Permission mode">
+        <option value="bypassPermissions">tools: auto</option>
+        <option value="acceptEdits">edits: auto</option>
+        <option value="auto">auto-review</option>
+        <option value="plan">plan (read-only)</option>
+        <option value="dontAsk">strict</option>
+        <option value="default">ask</option>
+      </select>
+    </div>
     <div class="ctxline"><span id="cwdLabel"></span><span id="statsLabel" class="muted"></span><span id="sessionLabel" class="muted"></span><span class="spacer"></span><button id="fileCtx" type="button" class="ctxtoggle" aria-pressed="false" title="Include the active editor file with every message">📎 file</button></div>
     <div id="ctxbar" class="ctxbar hidden" role="progressbar" aria-label="Context window usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Estimated context usage"><div class="ctxbar-track"><div id="ctxbarfill" class="ctxbar-fill"></div></div><span id="ctxbarlabel" class="muted"></span></div>
     <div id="queueRow" class="queue hidden"></div>
@@ -1767,20 +1899,43 @@ function getSettingsHtml(webview) {
         <option value="dontAsk">Strict</option>
         <option value="default">Ask</option>
       </select></label>
-      <label for="setting-showthinking">Show thinking <input type="checkbox" id="setting-showthinking" checked /></label>
+      <label class="checkbox-row" for="setting-showthinking"><input type="checkbox" id="setting-showthinking" checked /><span>Show thinking</span></label>
       <label for="setting-exepath">Executable path <input type="text" id="setting-exepath" placeholder="Auto-detect (e.g. ~/.local/bin/grok)" /></label>
       <label for="setting-extraargs">Extra args <input type="text" id="setting-extraargs" placeholder='--flag "value with spaces"' /></label>
-      <label for="setting-includefile">Include active file with every message <input type="checkbox" id="setting-includefile" /></label>
+      <label class="checkbox-row" for="setting-includefile"><input type="checkbox" id="setting-includefile" /><span>Include active file with every message</span></label>
       <label for="setting-ctxwindow">Context window tokens (0 = auto-detect, -1 = hide) <input type="number" id="setting-ctxwindow" min="-1" step="1000" /></label>
-      <label for="setting-compactmodel">Summary model for /compact and forks (empty = CLI default) <input type="text" id="setting-compactmodel" placeholder="e.g. grok-4.5" /></label>
-      <label for="setting-streampartial">Stream partial messages (token-by-token text) <input type="checkbox" id="setting-streampartial" checked /></label>
+      <label for="setting-compactmodel">Summary model for /compact and forks (empty = CLI default) <input type="text" id="setting-compactmodel" placeholder="e.g. grok-4.7-build-fast" /></label>
+      <label class="checkbox-row" for="setting-streampartial"><input type="checkbox" id="setting-streampartial" checked /><span>Stream partial messages (token-by-token text)</span></label>
       <label for="setting-effort">Reasoning effort <select id="setting-effort"><option value="">CLI default</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
       <label for="setting-timestamps">Turn timestamps <select id="setting-timestamps"><option value="off">Off</option><option value="minimal">Minimal (HH:MM)</option><option value="on">Full (HH:MM:SS)</option></select></label>
+      <h2 class="section-heading">Embeddings &amp; Code Search</h2>
+      <label for="setting-emb-source">Index source <select id="setting-emb-source">
+        <option value="auto">Auto (local folder, then shared Kilo)</option>
+        <option value="kilo">Shared Kilo LanceDB only</option>
+        <option value="local">Local folder index only</option>
+        <option value="off">Off</option>
+      </select></label>
+      <label for="setting-emb-kilodb">Kilo LanceDB database (empty = auto) <select id="setting-emb-kilodb"><option value="">Auto (folder / workspace)</option></select></label>
+      <label for="setting-emb-autohint">Prompt hint injection <select id="setting-emb-autohint">
+        <option value="off">Off</option>
+        <option value="first-turn">First turn of session</option>
+        <option value="always">Always</option>
+      </select></label>
+      <label for="setting-emb-limit">Max search results (1–50) <input type="number" id="setting-emb-limit" min="1" max="50" step="1" value="8" /></label>
+      <label for="setting-emb-minscore">Minimum similarity score (0.0–1.0) <input type="number" id="setting-emb-minscore" min="0" max="1" step="0.05" value="0.35" /></label>
       <div class="btn-row">
         <button id="setting-save" type="button" class="send">Save</button>
         <span id="setting-dirty" class="muted hidden" aria-live="polite">Unsaved changes</span>
       </div>
       <div id="setting-error" class="form-error hidden" role="alert"></div>
+      <dialog id="confirm-unsaved-dialog" aria-labelledby="confirm-unsaved-title">
+        <h2 id="confirm-unsaved-title">Discard unsaved changes?</h2>
+        <p class="muted">You have unsaved settings changes. Close settings and discard them?</p>
+        <form method="dialog" class="dialog-actions">
+          <button type="submit" value="cancel" class="secondary" autofocus>Keep editing</button>
+          <button type="submit" value="discard" class="stop">Discard &amp; close</button>
+        </form>
+      </dialog>
     </div>
     <div class="tab-content hidden" id="tab-auth" role="tabpanel" aria-labelledby="tabbtn-auth">
       <h2>Auth</h2>
@@ -1900,6 +2055,30 @@ function validateSettingValue(key, value) {
       const n = Number(value);
       if (!Number.isFinite(n)) return { ok: false };
       return { ok: true, value: Math.max(10, Math.min(1000, Math.floor(n))) };
+    }
+    case 'embeddings.source':
+      return typeof value === 'string' && semantic.EMBEDDING_SOURCES.includes(value.trim().toLowerCase())
+        ? { ok: true, value: value.trim().toLowerCase() }
+        : { ok: false };
+    case 'embeddings.kiloDb': {
+      if (typeof value !== 'string') return { ok: false };
+      const trimmed = value.trim();
+      if (trimmed && !semantic.isValidKiloDbName(trimmed)) return { ok: false };
+      return { ok: true, value: trimmed };
+    }
+    case 'embeddings.autoHint':
+      return typeof value === 'string' && semantic.AUTO_HINT_MODES.includes(value.trim().toLowerCase())
+        ? { ok: true, value: value.trim().toLowerCase() }
+        : { ok: false };
+    case 'embeddings.searchLimit': {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return { ok: false };
+      return { ok: true, value: semantic.clampLimit(n) };
+    }
+    case 'embeddings.searchMinScore': {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return { ok: false };
+      return { ok: true, value: semantic.clampMinScore(n) };
     }
     default:
       return { ok: false };
@@ -2024,84 +2203,58 @@ async function applySettingsBatch(entries, source) {
       logWarn(`CLI refresh after executablePath change failed: ${(err && err.message) || String(err)}`);
     });
   }
-}
-
-async function publishCodeStatus(source) {
-  const seq = ++codeStatusSeq;
-  const expectedCwd = workspaceCwd();
-  const broadcastStatus = (summary, extra) => {
-    const payload = {
-      type: 'codeStatus',
-      summary,
-      detail: '',
-      root: expectedCwd,
-      source: '',
-      scope: 'folder',
-      blocks: 0,
-      indexedAt: '',
-      indexing: false,
-      proxyUp: false,
-      ready: false,
-      ...(extra || {}),
-    };
-    postChat(payload);
-    if (source && !chatSurfaces.has(source)) postChat(payload, source);
-  };
-  if (!isWorkspaceTrusted()) {
-    broadcastStatus('Trust this workspace to search code.');
-    return;
-  }
-  try {
-    const st = await semantic.describeTarget(expectedCwd, expectedCwd, { logger: extLogger });
-    if (seq !== codeStatusSeq || !ctx || workspaceCwd() !== expectedCwd) return;
-    const indexing = semantic.isIndexing();
-    broadcastStatus(indexing ? 'Indexing… this spends embedding money.' : ((st && st.summary) || 'Code search'), {
-      detail: (st && st.detail) || '',
-      root: (st && st.root) || expectedCwd,
-      source: (st && st.source) || '',
-      scope: (st && st.scope) || 'folder',
-      blocks: Number(st && st.blocks) || 0,
-      indexedAt: (st && st.indexedAt) || '',
-      indexing,
-      proxyUp: Boolean(st && st.proxyUp),
-      ready: Boolean(st && st.ready),
-    });
-  } catch (err) {
-    if (seq !== codeStatusSeq || !ctx || workspaceCwd() !== expectedCwd) return;
-    logWarn(`Code status check failed: ${(err && err.message) || String(err)}`);
-    broadcastStatus('Code search is unavailable.');
+  for (const key of EMBEDDINGS_SETTING_KEYS) {
+    if (appliedKeys.has(key)) {
+      publishCodeStatus({ fresh: true }).catch((err) => {
+        logWarn(`Code status refresh after embeddings setting change failed: ${(err && err.message) || String(err)}`);
+      });
+      break;
+    }
   }
 }
 
-async function handleCodeRefresh(source) {
-  if (!isWorkspaceTrusted()) {
-    postChat({ type: 'event', event: { kind: 'addNotice', text: 'Trust this workspace before building a code index.' } }, source);
-    await publishCodeStatus(source);
-    return;
-  }
-  let started;
+async function publishCodeStatus(sourceOrOpts) {
+  const opts = sourceOrOpts && typeof sourceOrOpts === 'object' && !('postMessage' in sourceOrOpts)
+    ? sourceOrOpts
+    : { target: sourceOrOpts, fresh: false };
+  return getCodeIndex().publishStatus(opts);
+}
+
+async function handleCodeRefresh(source, opts) {
+  return getCodeIndex().refresh({
+    target: source,
+    forceLocal: Boolean(opts && opts.forceLocal),
+  });
+}
+
+async function handleSetEmbeddingsSettings(values, source) {
+  if (!values || typeof values !== 'object') return;
+  const entries = Object.entries(values).filter(([key]) => EMBEDDINGS_SETTING_KEYS.has(key));
+  if (!entries.length) return;
+  suppressConfigRefresh++;
+  let changed = false;
+  let rejected = false;
   try {
-    started = await semantic.beginIndex(workspaceCwd(), workspaceCwd(), { logger: extLogger });
-  } catch (err) {
-    logWarn(`Code index start failed: ${(err && err.message) || String(err)}`);
-    postChat({ type: 'event', event: { kind: 'addNotice', text: 'Code index failed.' } }, source);
-    await publishCodeStatus(source);
-    return;
+    for (const [key, value] of entries) {
+      const checked = validateSettingValue(key, value);
+      if (!checked.ok) {
+        logWarn(`Rejected invalid embeddings setting update for ${key}`);
+        rejected = true;
+        continue;
+      }
+      const res = await updateConfigSafe(key, checked.value);
+      if (res.ok) changed = true;
+      else rejected = true;
+    }
+  } finally {
+    suppressConfigRefresh--;
   }
-  postChat({ type: 'event', event: { kind: 'addNotice', text: (started && started.notice) || 'Code index did not start.' } }, source);
-  await publishCodeStatus(source);
-  if (started && started.promise) {
-    started.promise.then((res) => {
-      const msg = (res && res.notice) || (res && res.ok
-        ? `Code index finished for ${started.name}.`
-        : 'Code index failed.');
-      postChat({ type: 'event', event: { kind: 'addNotice', text: msg } });
-      return publishCodeStatus();
-    }).catch((err) => {
-      logWarn(`Code index promise rejected: ${(err && err.message) || String(err)}`);
-      postChat({ type: 'event', event: { kind: 'addNotice', text: 'Code index failed.' } });
-      return publishCodeStatus();
-    });
+  if (changed) {
+    refreshUi();
+    await publishCodeStatus({ fresh: true, target: source });
+  } else if (rejected) {
+    refreshUi();
+    await publishCodeStatus({ fresh: false, target: source });
   }
 }
 
@@ -2112,15 +2265,34 @@ async function handleWebviewMessage(msg, source, kind, opts) {
       await publishMcpList(source);
       break;
     case 'codeStatus':
-      await publishCodeStatus(source);
+      await publishCodeStatus({ fresh: Boolean(msg.fresh), target: source });
       break;
     case 'codeRefresh':
-      await handleCodeRefresh(source);
+      await handleCodeRefresh(source, { forceLocal: Boolean(msg.forceLocal) });
+      break;
+    case 'codeCancel':
+      await getCodeIndex().cancel({ target: source });
+      break;
+    case 'codeClearLocal':
+      await getCodeIndex().clearLocal({ target: source });
+      break;
+    case 'codeSearch':
+      await getCodeIndex().search(msg.question, { inline: true, target: source });
+      break;
+    case 'codeStartProxy':
+      await getCodeIndex().startProxy({ target: source });
+      break;
+    case 'codeStopProxy':
+      await getCodeIndex().stopProxy({ target: source });
+      break;
+    case 'setEmbeddingsSettings':
+      await handleSetEmbeddingsSettings(msg.values, source);
       break;
     case 'saveMcpSelection':
       await saveMcpSelection(msg, source);
       break;
     case 'ready':
+      ensureCliInitialized();
       ensureDurableHistoryMerged().catch(() => {});
       post({ type: 'state', state: currentState() }, source);
       if (kind !== 'settings') {
@@ -2130,10 +2302,11 @@ async function handleWebviewMessage(msg, source, kind, opts) {
           postChat({ type: 'prefill', text: pendingPrefill }, source);
           pendingPrefill = '';
         }
-        publishCodeStatus(source).catch(() => {});
       }
+      publishCodeStatus({ fresh: false, target: source }).catch(() => {});
       break;
     case 'send':
+      ensureCliInitialized();
       if (await handleSlashCommand(msg.text, opts)) break;
       await runTurn(msg.text);
       break;
@@ -2149,6 +2322,7 @@ async function handleWebviewMessage(msg, source, kind, opts) {
       activeConversationId = null;
       sessionStats = null;
       lastSessionId = null;
+      hintSentForSessionId = null;
       lastContextWindow = null;
       compactSeed = null;
       pendingPrefill = '';
@@ -2223,7 +2397,14 @@ async function handleWebviewMessage(msg, source, kind, opts) {
       const raw = expandHome(String(msg.path || '').trim(), os.homedir());
       if (!raw) break;
       try {
-        const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspaceCwd(), raw);
+        let resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspaceCwd(), raw);
+        if (!path.isAbsolute(raw) && !fs.existsSync(resolved)) {
+          const codeRoot = codeIndex && codeIndex.getLastStatus && codeIndex.getLastStatus() && codeIndex.getLastStatus().root;
+          if (codeRoot && codeRoot !== workspaceCwd()) {
+            const alt = path.resolve(codeRoot, raw);
+            if (fs.existsSync(alt)) resolved = alt;
+          }
+        }
         const canonical = canonicalizePathSync(resolved);
         if (!canonical) {
           vscode.window.showWarningMessage(`Could not safely resolve path: ${raw}`);
@@ -2237,7 +2418,12 @@ async function handleWebviewMessage(msg, source, kind, opts) {
           );
           if (choice !== 'Open') break;
         }
-        await vscode.window.showTextDocument(vscode.Uri.file(canonical), { preview: true });
+        const showOpts = { preview: true };
+        const lineNum = Number(msg.line);
+        if (Number.isInteger(lineNum) && lineNum >= 1 && typeof vscode.Range === 'function') {
+          showOpts.selection = new vscode.Range(lineNum - 1, 0, lineNum - 1, 0);
+        }
+        await vscode.window.showTextDocument(vscode.Uri.file(canonical), showOpts);
       } catch (err) {
         vscode.window.showWarningMessage(`Could not open ${raw}: ${err && err.message}`);
       }
@@ -2284,8 +2470,10 @@ async function handleWebviewMessage(msg, source, kind, opts) {
       post({ type: 'stats', stats: sessionStats }, source);
       break;
     case 'openExternal':
-      if (typeof msg.href === 'string' && /^https?:\/\//i.test(msg.href)) {
-        await vscode.env.openExternal(vscode.Uri.parse(msg.href));
+      if (isSafeExternalUrl(msg.href)) {
+        await vscode.env.openExternal(vscode.Uri.parse(msg.href.trim()));
+      } else {
+        logWarn('Blocked unsafe external URL from webview.');
       }
       break;
     default:
@@ -2297,6 +2485,10 @@ function stopChild(detach) {
   const hadSummary = summarizing || Boolean(activeSummaryHandle);
   const hadPreSpawn = !activeTurn && preSpawnTurnId !== 0;
   cancelActiveSummary();
+  if (preSpawnAbort) {
+    try { preSpawnAbort.abort(); } catch (_) { /* ignore */ }
+    preSpawnAbort = null;
+  }
   const handle = activeTurn;
   if (detach || hadPreSpawn) {
     activeTurnId++;
@@ -2308,6 +2500,7 @@ function stopChild(detach) {
     handle.stop(Boolean(detach));
   } else if (hadPreSpawn && !detach) {
     emitEvent({ kind: 'turn_end', cancelled: true, code: null, signal: null });
+    void flushTranscriptNow();
     refreshUi();
   } else if (hadSummary && !detach) {
     postChat({ type: 'event', event: { kind: 'addNotice', text: 'Summarization cancelled.' } });
@@ -2396,16 +2589,27 @@ async function runTurn(text, displayPrompt, turnOpts) {
     }
   }
   preSpawnTurnId = turnId;
+  const isFirstTurn = !lastSessionId || hintSentForSessionId !== lastSessionId;
+  const probeAc = new AbortController();
+  preSpawnAbort = probeAc;
+  let injectedHint = false;
   try {
-    const found = await semantic.describeTarget(workspaceCwd(), workspaceCwd(), { hintOnly: true, logger: extLogger });
-    if (found && found.hint) cliPrompt = found.hint + cliPrompt;
+    const hint = await getCodeIndex().getTurnHint({ isFirstTurn, signal: probeAc.signal });
+    if (hint) {
+      cliPrompt = hint + cliPrompt;
+      injectedHint = true;
+    }
   } catch (err) {
     logWarn(`Code search hint check failed: ${(err && err.message) || String(err)}`);
   } finally {
+    if (preSpawnAbort === probeAc) preSpawnAbort = null;
     if (preSpawnTurnId === turnId) preSpawnTurnId = 0;
   }
   if (turnId !== activeTurnId || conversationEpoch !== turnEpoch || !running || !ctx) {
     return;
+  }
+  if (injectedHint) {
+    hintSentForSessionId = lastSessionId || '__pending__';
   }
 
   const mode = PERMISSION_MODES.includes(st.mode) ? st.mode : 'bypassPermissions';
@@ -2448,6 +2652,7 @@ async function runTurn(text, displayPrompt, turnOpts) {
         action: missing ? 'install' : null,
       });
       emitEvent({ kind: 'turn_end', cancelled: false, code: -1, signal: null });
+      void flushTranscriptNow();
       refreshUi();
     },
     onBufferOverflow() {
@@ -2461,6 +2666,7 @@ async function runTurn(text, displayPrompt, turnOpts) {
       if (ui.kind === 'system') {
         if (ui.sessionId && isSafeSessionId(ui.sessionId)) {
           lastSessionId = ui.sessionId;
+          if (hintSentForSessionId === '__pending__') hintSentForSessionId = ui.sessionId;
           if (ctx) Promise.resolve(ctx.workspaceState.update(SESSION_KEY, ui.sessionId)).catch(() => {});
         }
         if (ui.auth && cliInfo.auth !== 'signed-in') {
@@ -2479,6 +2685,7 @@ async function runTurn(text, displayPrompt, turnOpts) {
       if (ui.kind === 'result') {
         if (ui.sessionId && isSafeSessionId(ui.sessionId)) {
           lastSessionId = ui.sessionId;
+          if (hintSentForSessionId === '__pending__') hintSentForSessionId = ui.sessionId;
           if (ctx) Promise.resolve(ctx.workspaceState.update(SESSION_KEY, ui.sessionId)).catch(() => {});
         }
         if (typeof ui.contextWindow === 'number' && ui.contextWindow > 0) {
@@ -2534,6 +2741,7 @@ async function runTurn(text, displayPrompt, turnOpts) {
 
       if (summary.badResume) {
         lastSessionId = null;
+        hintSentForSessionId = null;
         if (sessionStats) {
           sessionStats = {
             ...sessionStats,
@@ -2570,6 +2778,7 @@ async function runTurn(text, displayPrompt, turnOpts) {
       }
 
       emitEvent({ kind: 'turn_end', cancelled: summary.cancelled, code: summary.code, signal: summary.signal });
+      void flushTranscriptNow();
       notifyTurnFinished(summary);
       // Unlock UI immediately after updating SESSION_KEY/auth/compactSeed.
       refreshUi();
@@ -2616,6 +2825,13 @@ function saveMcpSelection(msg, source) {
       let current = lastMcpServers;
       if (!Array.isArray(current)) {
         const listRes = await runCli(['mcp', 'list'], 20000);
+        if (!listRes.ok) {
+          const detail = formatMcpListNotice('', listRes.err || formatExitMessage(listRes.code, listRes.signal));
+          logWarn(`saveMcpSelection failed to load MCP list: ${detail}`);
+          postChat({ type: 'mcpSaveResult', ok: false }, source);
+          postChat({ type: 'event', event: { kind: 'addNotice', text: detail } }, source);
+          return;
+        }
         current = summarizeMcpList(listRes.out);
         lastMcpServers = current;
       }
@@ -2661,20 +2877,36 @@ async function publishMcpList(target, opts) {
     if (seq !== mcpListSeq || !ctx || workspaceCwd() !== expectedCwd) return;
     if (!res.ok) {
       logWarn(`grok mcp list failed (code=${res.code}, signal=${res.signal || 'none'}): ${(res.err || '').trim()}`);
+      const noticeText = formatMcpListNotice('', res.err || 'grok mcp list failed');
+      broadcastServers({
+        type: 'mcpServers',
+        servers: Array.isArray(lastMcpServers) ? lastMcpServers : [],
+        error: noticeText,
+      });
+      if (emitNotice) {
+        postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
+      }
+      return;
     }
     const servers = summarizeMcpList(res.out);
     lastMcpServers = servers;
-    const noticeText = formatMcpListNotice(res.out, res.ok ? '' : (res.err || 'grok mcp list failed'));
+    const noticeText = formatMcpListNotice(res.out, '');
     broadcastServers({ type: 'mcpServers', servers, error: servers.length ? '' : noticeText });
-    if (emitNotice || !servers.length) {
+    if (emitNotice) {
       postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
     }
   } catch (err) {
     if (seq !== mcpListSeq || !ctx || workspaceCwd() !== expectedCwd) return;
     logWarn(`publishMcpList failed: ${(err && err.message) || String(err)}`);
     const noticeText = formatMcpListNotice('', (err && err.message) || 'grok mcp list failed');
-    broadcastServers({ type: 'mcpServers', servers: [], error: noticeText });
-    postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
+    broadcastServers({
+      type: 'mcpServers',
+      servers: Array.isArray(lastMcpServers) ? lastMcpServers : [],
+      error: noticeText,
+    });
+    if (emitNotice) {
+      postChat({ type: 'event', event: { kind: 'addNotice', text: noticeText } }, target);
+    }
   }
 }
 
@@ -2838,6 +3070,7 @@ class ChatViewProvider {
     };
     view.webview.html = getWebviewHtml(view.webview);
     const untrack = trackWebview(view.webview, 'chat');
+    ensureCliInitialized();
     ensureDurableHistoryMerged().catch(() => {});
     view.onDidDispose(() => untrack());
   }
@@ -2851,6 +3084,7 @@ function attachPanel(context, webviewPanel) {
   };
   panel.webview.html = getWebviewHtml(panel.webview);
   const untrack = trackWebview(panel.webview, 'chat');
+  ensureCliInitialized();
   ensureDurableHistoryMerged().catch(() => {});
   panel.onDidDispose(() => {
     untrack();
@@ -2867,6 +3101,7 @@ function attachSettingsPanel(context, webviewPanel) {
   };
   settingsPanel.webview.html = getSettingsHtml(settingsPanel.webview);
   const untrack = trackWebview(settingsPanel.webview, 'settings');
+  ensureCliInitialized();
   settingsPanel.onDidDispose(() => {
     untrack();
     settingsPanel = null;
@@ -2939,18 +3174,27 @@ function startLiveIpcIfTrusted() {
     isTrusted: () => isWorkspaceTrusted(),
     logger: extLogger,
     getEpoch: () => conversationEpoch,
-    getState: () => ({
-      mode: 'vscode',
-      cwd: workspaceCwd(),
-      busy: Boolean(running || summarizing || forking),
-      trusted: isWorkspaceTrusted(),
-      epoch: conversationEpoch,
-      state: currentState(),
-      transcriptTail: transcript.slice(-200),
-    }),
-    onSend: (text) => handleWebviewMessage({ type: 'send', text }, undefined, undefined, { backgroundCompact: true }),
+    getState: () => {
+      ensureCliInitialized();
+      return {
+        mode: 'vscode',
+        cwd: workspaceCwd(),
+        busy: Boolean(running || summarizing || forking),
+        trusted: isWorkspaceTrusted(),
+        epoch: conversationEpoch,
+        state: currentState(),
+        transcriptTail: transcript.slice(-200),
+      };
+    },
+    onSend: (text) => {
+      ensureCliInitialized();
+      return handleWebviewMessage({ type: 'send', text }, undefined, undefined, { backgroundCompact: true });
+    },
     onStop: () => stopChild(false),
-    onNew: () => handleWebviewMessage({ type: 'newChat' }),
+    onNew: () => {
+      ensureCliInitialized();
+      return handleWebviewMessage({ type: 'newChat' });
+    },
   });
   liveIpc = instance;
   instance.start().catch((err) => {
@@ -3022,24 +3266,27 @@ function activate(context) {
   context.subscriptions.push(statusItem);
 
   const disposables = [
-    vscode.commands.registerCommand('grokBuild.open', () => focusChat()),
+    vscode.commands.registerCommand('grokBuild.open', () => { ensureCliInitialized(); return focusChat(); }),
     vscode.commands.registerCommand('grokBuild.newChat', async () => {
+      ensureCliInitialized();
       await handleWebviewMessage({ type: 'newChat' });
       focusChat();
     }),
-    vscode.commands.registerCommand('grokBuild.openEditor', () => { createPanel(context).reveal(); }),
+    vscode.commands.registerCommand('grokBuild.openEditor', () => { ensureCliInitialized(); createPanel(context).reveal(); }),
     vscode.commands.registerCommand('grokBuild.stop', () => stopChild(false)),
-    vscode.commands.registerCommand('grokBuild.askSelection', askAboutSelection),
-    vscode.commands.registerCommand('grokBuild.pickModel', pickModel),
-    vscode.commands.registerCommand('grokBuild.signIn', startSignIn),
+    vscode.commands.registerCommand('grokBuild.askSelection', () => { ensureCliInitialized(); return askAboutSelection(); }),
+    vscode.commands.registerCommand('grokBuild.pickModel', () => { ensureCliInitialized(); return pickModel(); }),
+    vscode.commands.registerCommand('grokBuild.signIn', () => { ensureCliInitialized(); return startSignIn(); }),
     vscode.commands.registerCommand('grokBuild.openSettings', () => {
+      ensureCliInitialized();
       createSettingsPanel(context).reveal();
     }),
     vscode.commands.registerCommand('grokBuild.signOut', async () => {
+      ensureCliInitialized();
       await signOutReal();
     }),
-    vscode.commands.registerCommand('grokBuild.useTerminalContext', () => useTerminalContext()),
-    vscode.commands.registerCommand('grokBuild.exportConversation', () => exportConversationMarkdown()),
+    vscode.commands.registerCommand('grokBuild.useTerminalContext', () => { ensureCliInitialized(); return useTerminalContext(); }),
+    vscode.commands.registerCommand('grokBuild.exportConversation', () => { ensureCliInitialized(); return exportConversationMarkdown(); }),
     vscode.commands.registerCommand('grokBuild.clearHistory', async () => {
       const choice = await vscode.window.showWarningMessage(
         'Clear all saved Grok Build conversation history for this workspace? This cannot be undone.',
@@ -3095,6 +3342,9 @@ function activate(context) {
       if (e.affectsConfiguration('grokBuild.executablePath')) {
         refreshCliInfo().catch((err) => logWarn(`Config executablePath refresh failed: ${(err && err.message) || String(err)}`));
       }
+      if (e.affectsConfiguration('grokBuild.embeddings')) {
+        publishCodeStatus({ fresh: true }).catch((err) => logWarn(`Config embeddings refresh failed: ${(err && err.message) || String(err)}`));
+      }
       refreshUi();
     }),
   ];
@@ -3129,13 +3379,14 @@ function activate(context) {
   if (typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
     disposables.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
       logInfo('Workspace trust granted — initializing CLI info, skills, and durable history.');
+      cliInitialized = true;
       startLiveIpcIfTrusted();
       registerSkills().catch((err) => logWarn(`Skill discovery on trust failed: ${(err && err.message) || String(err)}`));
       if (historyRequested || chatSurfaces.size > 0 || settingsSurfaces.size > 0 || hasPendingLegacyKey) {
         ensureDurableHistoryMerged().catch((err) => logWarn(`History merge on trust failed: ${(err && err.message) || String(err)}`));
       }
       refreshCliInfo().catch((err) => logWarn(`CLI refresh on trust failed: ${(err && err.message) || String(err)}`));
-      publishCodeStatus().catch((err) => logWarn(`Code status refresh on trust failed: ${(err && err.message) || String(err)}`));
+      publishCodeStatus({ fresh: true }).catch((err) => logWarn(`Code status refresh on trust failed: ${(err && err.message) || String(err)}`));
       publishMcpList().catch((err) => logWarn(`MCP refresh on trust failed: ${(err && err.message) || String(err)}`));
       refreshUi();
     }));
@@ -3146,10 +3397,10 @@ function activate(context) {
       if (liveIpc && typeof liveIpc.refreshDiscovery === 'function') {
         liveIpc.refreshDiscovery();
       }
-      if (isWorkspaceTrusted()) {
+      if (isWorkspaceTrusted() && cliInitialized) {
         registerSkills().catch((err) => logWarn(`Skill discovery on workspace change failed: ${(err && err.message) || String(err)}`));
       }
-      publishCodeStatus().catch((err) => logWarn(`Code status refresh on workspace change failed: ${(err && err.message) || String(err)}`));
+      publishCodeStatus({ fresh: true }).catch((err) => logWarn(`Code status refresh on workspace change failed: ${(err && err.message) || String(err)}`));
       publishMcpList().catch((err) => logWarn(`MCP refresh on workspace change failed: ${(err && err.message) || String(err)}`));
       refreshUi();
     }));
@@ -3160,12 +3411,21 @@ function activate(context) {
   updateStatusBar();
   if (isWorkspaceTrusted()) {
     startLiveIpcIfTrusted();
-    registerSkills().catch((err) => logWarn(`Startup skill discovery failed: ${(err && err.message) || String(err)}`));
-    // Defer durable history directory scan until first chat/history access (no eager startup scan).
-    refreshCliInfo().catch((err) => logWarn(`Startup CLI check failed: ${(err && err.message) || String(err)}`));
+    // Defer registerSkills(), refreshCliInfo(), and durable history scans until
+    // first webview open, command invocation, or incoming Live IPC request.
   } else {
     logInfo('Workspace is untrusted — deferring CLI checks, workspace skills, and durable history.');
   }
+}
+
+function waitProcExit(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null || typeof proc.once !== 'function') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    proc.once('exit', resolve);
+    proc.once('close', resolve);
+  });
 }
 
 function deactivate() {
@@ -3184,10 +3444,25 @@ function deactivate() {
   }
   pendingFlushes.push(historyOpQueue.catch(() => {}));
 
+  // Capture summary, active turn, and helper child processes BEFORE cancelling so deactivate() can await their exit.
+  const summaryProc = activeSummaryHandle && activeSummaryHandle.proc ? activeSummaryHandle.proc : null;
+  const turnProc = activeTurn && activeTurn.proc ? activeTurn.proc : null;
+  if (summaryProc) pendingFlushes.push(waitProcExit(summaryProc));
+  if (turnProc) pendingFlushes.push(waitProcExit(turnProc));
+
   cancelActiveSummary();
   stopChild(true);
-  if (typeof semantic.dispose === 'function') semantic.dispose();
+
+  if (codeIndex) {
+    const ci = codeIndex;
+    codeIndex = null;
+    pendingFlushes.push(Promise.resolve(ci.dispose()).catch(() => {}));
+  } else if (typeof semantic.dispose === 'function') {
+    pendingFlushes.push(Promise.resolve(semantic.dispose()).catch(() => {}));
+  }
+
   for (const h of Array.from(activeHelperProcs)) {
+    if (h && h.proc) pendingFlushes.push(waitProcExit(h.proc));
     terminateProcess(h.proc, { graceMs: 500, detached: h.detached });
   }
   activeHelperProcs.clear();
@@ -3195,9 +3470,11 @@ function deactivate() {
   // Reset module globals cleanly.
   activeSummaryToken++;
   preSpawnTurnId = 0;
+  preSpawnAbort = null;
+  hintSentForSessionId = null;
+  cliInitialized = false;
   lastMcpServers = null;
   mcpListSeq++;
-  codeStatusSeq++;
   skillRefreshSeq++;
   mcpSaveQueue = Promise.resolve();
   summarizing = false;

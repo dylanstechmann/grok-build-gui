@@ -908,3 +908,229 @@ test('chat.js: workbench drawers (Commands/Code/MCP), pinned Enter safety, Talle
   dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
   assert.equal(now.textContent, 'Running', 'stale tool name must not reappear when next turn starts');
 });
+
+test('chat.js v0.8.4: read-only slash runs immediately while busy, sendPending guards steering/skills, zero-arg slash skips trailing space + renders argsHint, keyboard-scrollable code/diff/tool pre, diff expand toggle, and history tooltips', () => {
+  const dom = loadChatDom();
+  const input = dom.byId.get('input');
+
+  // 1. Read-only /search, /usage, /context-window execute immediately while busy (never queued!)
+  dom.byId.get('queueRow').classList.add('hidden');
+  dom.win.dispatchMessage({ type: 'state', state: { busy: true } });
+  dom.posted.length = 0;
+  for (const cmd of ['/search auth token', '/usage', '/context-window']) {
+    input.value = cmd;
+    dom.byId.get('send').dispatch('click');
+    assert.ok(dom.posted.some((m) => m.type === 'send' && m.text === cmd), `${cmd} must execute immediately while busy`);
+  }
+  assert.equal(dom.byId.get('queueRow').classList.contains('hidden'), true, 'read-only commands must not enter queuedPrompts');
+
+  // 2. Turn-launching steering command (/plan) sets sendPending to prevent double-submit race
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false } });
+  dom.posted.length = 0;
+  input.value = '/plan do thing 1';
+  dom.byId.get('send').dispatch('click');
+  input.value = 'rapid second follow-up';
+  dom.byId.get('send').dispatch('click');
+  assert.equal(dom.posted.filter((m) => m.type === 'send').length, 1, 'second click right after /plan must queue instead of double-sending');
+  assert.equal(dom.byId.get('queueRow').classList.contains('hidden'), false);
+  dom.win.dispatchMessage({ type: 'state', state: { busy: false, conversationEpoch: 2 } });
+
+  // 3. Zero-arg slash commands (/new, /compact, /mcp) omit trailing space on click & Tab; arg-taking (/model) appends space; argsHint renders!
+  input.value = '/ne';
+  input.dispatch('input');
+  const menu = dom.body.querySelector('.slash-menu');
+  assert.ok(menu.innerHTML.includes('data-cmd="/new"'));
+  input.dispatch('keydown', { key: 'Tab' });
+  assert.equal(input.value, '/new', 'zero-arg /new must not append trailing space on Tab');
+
+  input.value = '/com';
+  input.dispatch('input');
+  const compactItem = menu.querySelector('.slash-item');
+  compactItem.dispatch('click');
+  assert.equal(input.value, '/compact', 'zero-arg /compact must not append trailing space on click');
+
+  input.value = '/sea';
+  input.dispatch('input');
+  assert.ok(menu.innerHTML.includes('slash-args') && menu.innerHTML.includes('&lt;question&gt;'), 'argsHint must render in slash menu');
+  input.dispatch('keydown', { key: 'Tab' });
+  assert.equal(input.value, '/search ', 'arg-taking /search must append trailing space on Tab');
+
+  // 4. Keyboard-scrollable tabindex="0" role="region" on fenced code, .diffbody, .toolresult pre + diff expand button!
+  const codeHtml = vm.runInNewContext('md("```js\\nconsole.log(1);\\n```")', dom.sandbox);
+  assert.match(codeHtml, /<pre tabindex="0" role="region" aria-label="Code block \(js\)">/);
+
+  const bigContent = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join('\n');
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'turn_start', prompt: 'edit big file' } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_start', id: 'edit-big', name: 'Write', args: { file_path: 'big.txt', content: bigContent } } });
+  dom.win.dispatchMessage({ type: 'event', event: { kind: 'tool_end', id: 'edit-big', name: 'Write', ok: true, result: 'wrote 30 lines' } });
+  const diffBody = dom.byId.get('transcript').querySelector('.diffbody');
+  assert.equal(diffBody.getAttribute('tabindex'), '0');
+  assert.equal(diffBody.getAttribute('role'), 'region');
+  const expandBtn = dom.byId.get('transcript').querySelector('.diff-expand');
+  assert.ok(expandBtn && /Show 15 more lines/.test(expandBtn.textContent), 'truncated diff must offer inline expand toggle');
+  expandBtn.dispatch('click');
+  assert.equal(expandBtn.textContent, 'Show fewer lines');
+  assert.ok(diffBody.textContent.includes('line 30'), 'expanding diff must show all lines');
+  const toolPre = dom.byId.get('transcript').querySelector('pre');
+  assert.equal(toolPre.getAttribute('tabindex'), '0');
+  assert.equal(toolPre.getAttribute('role'), 'region');
+
+  // 5. History rows set title tooltips on truncated .history-title and .history-meta
+  dom.byId.get('history').dispatch('click');
+  dom.win.dispatchMessage({
+    type: 'history',
+    entries: [{ id: 'h1', title: 'Very long conversation title for tooltip check', preview: 'Detailed preview text', updatedAt: new Date().toISOString() }],
+  });
+  const histDialog = dom.body.querySelector('.history-panel');
+  assert.equal(histDialog.querySelector('.history-title').title, 'Very long conversation title for tooltip check');
+  assert.ok(histDialog.querySelector('.history-meta').title.includes('Detailed preview text'));
+});
+
+test('settings.js & extension.js v0.8.4: Embeddings fields, Back unsaved-changes confirmation, deferred startup, openExternal & workspaceCwd PATH hardening, and deactivate() awaiting dispose()', async () => {
+  // 1. Settings Embeddings fields, Back unsaved confirm, and History title tooltips
+  const sDom = makeMinimalDom([
+    ['back', 'button'],
+    ['tabbtn-general', 'button'], ['tabbtn-auth', 'button'], ['tabbtn-history', 'button'], ['tabbtn-about', 'button'],
+    'tab-general', 'tab-auth', 'tab-history', 'tab-about',
+    ['setting-model', 'select'], ['setting-mode', 'select'], ['setting-showthinking', 'input'],
+    ['setting-exepath', 'input'], ['setting-extraargs', 'input'], ['setting-includefile', 'input'],
+    ['setting-ctxwindow', 'input'], ['setting-compactmodel', 'input'], ['setting-streampartial', 'input'],
+    ['setting-effort', 'select'], ['setting-timestamps', 'select'], ['setting-maxhistory', 'input'],
+    ['setting-emb-source', 'select'], ['setting-emb-kilodb', 'select'], ['setting-emb-autohint', 'select'],
+    ['setting-emb-limit', 'input'], ['setting-emb-minscore', 'input'],
+    ['setting-save', 'button'], 'setting-dirty', 'setting-error', ['history-save-max', 'button'],
+    'auth-status', ['auth-signin', 'button'], ['auth-signout', 'button'], ['auth-refresh', 'button'],
+    ['history-list', 'button'], ['history-clear', 'button'], 'history-list-out', 'cli-version',
+    ['confirm-clear-dialog', 'dialog'], ['confirm-unsaved-dialog', 'dialog'],
+  ]);
+  for (const t of ['general', 'auth', 'history', 'about']) {
+    const b = sDom.byId.get('tabbtn-' + t);
+    b.className = 'tab';
+    b.dataset.tab = t;
+  }
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'media/extra-args.js'), 'utf8'), sDom.sandbox, { filename: 'media/extra-args.js' });
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'media/settings.js'), 'utf8'), sDom.sandbox, { filename: 'media/settings.js' });
+
+  sDom.win.dispatchMessage({
+    type: 'codeStatus',
+    databases: [{ dbName: 'proj-db-1', dim: 1024, blocks: 120, compatible: true, ready: true }],
+    kiloDb: '',
+  });
+  sDom.win.dispatchMessage({
+    type: 'state',
+    state: { embeddings: { source: 'kilo', kiloDb: 'proj-db-1', autoHint: 'always', searchLimit: 12, searchMinScore: 0.4 } },
+  });
+  assert.equal(sDom.byId.get('setting-emb-source').value, 'kilo');
+  assert.equal(sDom.byId.get('setting-emb-kilodb').value, 'proj-db-1');
+  assert.equal(sDom.byId.get('setting-emb-autohint').value, 'always');
+  assert.equal(sDom.byId.get('setting-emb-limit').value, '12');
+
+  // Marking form dirty -> clicking Back opens #confirm-unsaved-dialog instead of closing immediately
+  sDom.posted.length = 0;
+  sDom.byId.get('setting-emb-source').value = 'local';
+  sDom.byId.get('setting-emb-source').dispatch('change');
+  sDom.byId.get('back').dispatch('click');
+  const unsavedDlg = sDom.byId.get('confirm-unsaved-dialog');
+  assert.equal(unsavedDlg.open, true, 'Back while dirty must open confirm-unsaved-dialog');
+  assert.equal(sDom.posted.some((m) => m.type === 'closeSettingsPanel'), false);
+  unsavedDlg.close('cancel');
+  assert.equal(sDom.posted.some((m) => m.type === 'closeSettingsPanel'), false);
+  sDom.byId.get('back').dispatch('click');
+  unsavedDlg.close('discard');
+  assert.equal(sDom.posted.some((m) => m.type === 'closeSettingsPanel'), true);
+
+  // Settings History sets title tooltips on truncated .entry-meta
+  sDom.win.dispatchMessage({
+    type: 'history',
+    entries: [{ id: 's1', title: 'Settings Hist', preview: 'Truncated preview tooltip', updatedAt: new Date().toISOString() }],
+  });
+  assert.ok(sDom.byId.get('history-list-out').querySelector('.entry-meta').title.includes('Truncated preview tooltip'));
+
+  // 2. settings.css raises --target-size to 28px
+  const settingsCss = fs.readFileSync(path.join(ROOT, 'media/settings.css'), 'utf8');
+  assert.match(settingsCss, /--target-size:\s*28px/);
+
+  // 3. lib/cli.js isSafeExternalUrl & resolveBinary excluding workspaceCwd
+  const cli = require(path.join(ROOT, 'lib/cli.js'));
+  assert.equal(cli.isSafeExternalUrl('https://x.ai/docs'), true);
+  assert.equal(cli.isSafeExternalUrl('http://127.0.0.1:8311/healthz'), true);
+  assert.equal(cli.isSafeExternalUrl('http://evil.example/phish'), false);
+  assert.equal(cli.isSafeExternalUrl('https://user:pass@x.ai'), false);
+  assert.equal(cli.isSafeExternalUrl('https://x.ai/\nfoo'), false);
+
+  const os = require('node:os');
+  const fakeWs = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-ws-path-'));
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-empty-home-'));
+  try {
+    fs.writeFileSync(path.join(fakeWs, 'grok'), '#!/bin/sh\n');
+    assert.equal(
+      cli.resolveBinary('', emptyHome, { PATH: fakeWs }, 'linux', fakeWs),
+      'grok',
+      'resolveBinary must exclude workspaceCwd from PATH search'
+    );
+  } finally {
+    fs.rmSync(fakeWs, { recursive: true, force: true });
+    fs.rmSync(emptyHome, { recursive: true, force: true });
+  }
+
+  // 4. extension.js defers refreshCliInfo off activate() until first view open, and deactivate() awaits semantic.dispose()!
+  const { loadExtensionHarness } = require('./helpers');
+  let disposeResolved = false;
+  let releaseDispose = null;
+  let customDescribe = async () => ({ ok: true, proxyUp: false, ready: false, summary: 'Down' });
+  const openedExternal = [];
+  const h = loadExtensionHarness({
+    isTrusted: true,
+    semantic: {
+      describeTarget: (...args) => customDescribe(...args),
+      isIndexing: () => false,
+      dispose: () => new Promise((r) => {
+        releaseDispose = () => { disposeResolved = true; r(); };
+      }),
+    },
+  });
+  h.vscodeStub.env.openExternal = async (u) => { openedExternal.push(String(u)); return true; };
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(h.spawned.some((s) => s.args[0] === 'models'), false, 'activate() must defer refreshCliInfo() off onStartupFinished');
+    const view = h.mountChatView();
+    await view.send({ type: 'ready' });
+    assert.equal(h.spawned.some((s) => s.args[0] === 'models'), true, 'opening chat view must trigger deferred refreshCliInfo()');
+
+    // openExternal blocks http non-loopback and userinfo URLs
+    await view.send({ type: 'openExternal', href: 'http://evil.example/a' });
+    await view.send({ type: 'openExternal', href: 'https://user:pass@x.ai/' });
+    await view.send({ type: 'openExternal', href: 'https://x.ai/cli' });
+    assert.equal(openedExternal.length, 1);
+
+    // openFile resolves workspace-wide Kilo DB relative path via codeIndex.root with line selection!
+    const parentRoot = path.dirname(h.tmpDir);
+    const subFolderName = path.basename(h.tmpDir);
+    const targetFile = path.join(h.tmpDir, 'sample.js');
+    fs.writeFileSync(targetFile, 'line1\nline2\nline3\n');
+    const openedDocs = [];
+    h.vscodeStub.Range = function Range(sl, sc, el, ec) { this.sl = sl; this.sc = sc; this.el = el; this.ec = ec; };
+    h.vscodeStub.window.showTextDocument = async (uri, opts) => {
+      openedDocs.push({ fsPath: uri.fsPath, selection: opts && opts.selection });
+    };
+    customDescribe = async () => ({
+      ok: true, proxyUp: true, ready: true, source: 'kilo', scope: 'workspace', root: parentRoot, summary: 'Shared Kilo',
+    });
+    await view.send({ type: 'codeStatus', fresh: true });
+    await view.send({ type: 'openFile', path: `${subFolderName}/sample.js`, line: 3 });
+    assert.equal(openedDocs.length, 1);
+    assert.equal(fs.realpathSync(openedDocs[0].fsPath), fs.realpathSync(targetFile));
+    assert.equal(openedDocs[0].selection.sl, 2);
+
+    // deactivate() awaits semantic.dispose() Promise!
+    const deactP = h.ext.deactivate();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(disposeResolved, false, 'deactivate() must wait while semantic.dispose() is pending');
+    releaseDispose();
+    await deactP;
+    assert.equal(disposeResolved, true);
+  } finally {
+    if (releaseDispose && !disposeResolved) releaseDispose();
+    h.cleanup();
+  }
+});

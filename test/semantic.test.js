@@ -141,7 +141,7 @@ test('queryIndex and beginIndex pass -- delimiter, enforce fresh proxy + 500-cha
       indexRoot: indexes,
       run,
     });
-    assert.match(missing.notice, /Press Refresh/);
+    assert.match(missing.notice, /Build Index/);
     assert.equal(runs.length, 0);
 
     fs.mkdirSync(path.join(indexes, 'workspace'));
@@ -158,7 +158,7 @@ test('queryIndex and beginIndex pass -- delimiter, enforce fresh proxy + 500-cha
     assert.equal(tooLong.ok, false);
     assert.match(tooLong.notice, /max 500 characters/i);
 
-    // Flags precede `--` delimiter even when question starts with `-`
+    // Flags precede `--` delimiter even when question starts with `-`, and include `--proxy-only`
     const found = await client.queryIndex(ws, ws, '-panel', {
       fetchImpl: healthyFetch(),
       indexRoot: indexes,
@@ -166,7 +166,7 @@ test('queryIndex and beginIndex pass -- delimiter, enforce fresh proxy + 500-cha
     });
     assert.equal(found.ok, true);
     assert.equal(found.notice.includes('sk-or-v1-'), false);
-    assert.deepEqual(runs[0], ['query', '--limit', '8', '--min-score', '0.35', '--', 'workspace', '-panel']);
+    assert.deepEqual(runs[0], ['query', '--limit', '8', '--min-score', '0.35', '--proxy-only', '--', 'workspace', '-panel']);
 
     // Active lock held by live PID (with no childPid yet) blocks beginIndex
     const lockPath = path.join(indexes, '.refresh.lock');
@@ -631,12 +631,17 @@ test('extension.js: /search, codeStatus, codeRefresh (trusted & untrusted), trus
   }
 });
 
-test('Code row reports status + proxy recovery details, disables unusable buttons, and Search prefills or sends /search when ready', () => {
+test('Code row reports status + proxy recovery details, full state matrix (indexing/kilo-skip/kilo-unreadable/workspace-override), two-step confirm, Check/expand fresh probes, and inline Search', () => {
   const dom = makeMinimalDom([
     'transcript', 'srStatus', ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
     ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
     'statsLabel', 'authDot', 'hint', 'queueRow', 'codeBlock', 'codeSummary', 'codeBody',
-    ['codeToggle', 'button'], ['codeRefresh', 'button'], ['codeSearch', 'button'],
+    'codeStatusText', 'codeMetaLine', 'codeDetailLine', 'codeProgressLine', 'codeProxyInfo',
+    ['codeToggle', 'button'], ['codeCheck', 'button'], ['codeRefresh', 'button'], ['codeSearch', 'button'],
+    ['codeStartProxy', 'button'], ['codeStopProxy', 'button'], ['codeCopyProxy', 'button'],
+    ['codeSourceSelect', 'select'], ['codeKiloDbSelect', 'select'], ['codeAutoHintSelect', 'select'],
+    ['codeLimitInput', 'input'], ['codeMinScoreInput', 'input'], ['codeClearLocal', 'button'],
+    ['codeSearchInput', 'input'], ['codeSearchSubmit', 'button'], 'codeSearchResults',
   ]);
   const src = fs.readFileSync(path.join(__dirname, '../media/chat.js'), 'utf8');
   vm.runInNewContext(src, dom.sandbox, { filename: 'media/chat.js' });
@@ -646,17 +651,24 @@ test('Code row reports status + proxy recovery details, disables unusable button
 
   const summary = dom.byId.get('codeSummary');
   const toggle = dom.byId.get('codeToggle');
+  const checkBtn = dom.byId.get('codeCheck');
   const body = dom.byId.get('codeBody');
   const input = dom.byId.get('input');
   const refreshBtn = dom.byId.get('codeRefresh');
   const searchBtn = dom.byId.get('codeSearch');
+  const searchInp = dom.byId.get('codeSearchInput');
+  const searchSubmit = dom.byId.get('codeSearchSubmit');
+  const clearBtn = dom.byId.get('codeClearLocal');
+  const startProxyBtn = dom.byId.get('codeStartProxy');
+  const stopProxyBtn = dom.byId.get('codeStopProxy');
   toggle.setAttribute('aria-expanded', 'false');
   body.setAttribute('hidden', '');
   dom.posted.length = 0;
 
-  // Proxy down -> buttons disabled and #codeBody shows proxy health URL + start hint
+  // 1. Proxy down -> buttons disabled, Start Proxy enabled, #codeDetailLine shows health URL + start command
   dom.win.dispatchMessage({
     type: 'codeStatus',
+    trusted: true,
     summary: 'Embedding proxy is down. Search is unavailable.',
     root: '/workspace/demo',
     source: '',
@@ -665,21 +677,50 @@ test('Code row reports status + proxy recovery details, disables unusable button
     ready: false,
   });
   assert.match(summary.textContent, /Embedding proxy is down/);
-  assert.match(body.textContent, /127\.0\.0\.1:8311\/healthz/);
-  assert.match(body.textContent, /proxy\.py/);
+  assert.match(dom.byId.get('codeDetailLine').textContent, /127\.0\.0\.1:8311\/healthz/);
+  assert.match(dom.byId.get('codeDetailLine').textContent, /proxy\.py/);
   assert.equal(refreshBtn.disabled, true);
   assert.equal(searchBtn.disabled, true);
+  assert.equal(startProxyBtn.disabled, false);
+  assert.equal(stopProxyBtn.disabled, true);
 
+  // Expanding #codeToggle sends { type: 'codeStatus', fresh: true }; Check also sends it
   toggle.dispatch('click');
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
   assert.equal(body.getAttribute('hidden') == null, true);
+  assert.ok(dom.posted.some((m) => m.type === 'codeStatus' && m.fresh === true), 'expanding #codeToggle must request fresh codeStatus');
+  dom.posted.length = 0;
+  checkBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'codeStatus' && m.fresh === true), 'Check button must request fresh codeStatus');
   toggle.dispatch('click');
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(body.getAttribute('hidden'), '');
 
-  // Shared Kilo + proxyUp -> Search enabled, Refresh disabled (not rebuilt here)
+  // 2. Shared Kilo (folder scope) + proxyUp -> Search enabled, Build Index disabled; proxy telemetry shown
   dom.win.dispatchMessage({
     type: 'codeStatus',
+    trusted: true,
+    summary: 'Shared Kilo index · 100 blocks',
+    root: '/workspace/demo',
+    source: 'kilo',
+    scope: 'folder',
+    dbName: 'demo-abc',
+    blocks: 100,
+    indexing: false,
+    proxyUp: true,
+    proxyHealth: { up: true, model: 'qwen/qwen3-embedding-8b', dim: 1024, cached: 42000 },
+    ready: true,
+  });
+  assert.equal(searchBtn.disabled, false);
+  assert.equal(refreshBtn.disabled, true);
+  assert.equal(startProxyBtn.disabled, true);
+  assert.equal(stopProxyBtn.disabled, false);
+  assert.match(dom.byId.get('codeProxyInfo').textContent, /qwen\/qwen3-embedding-8b.*1024d.*42,000 cached/);
+
+  // 3. Shared Kilo (workspace scope) -> allows building a dedicated local folder index!
+  dom.win.dispatchMessage({
+    type: 'codeStatus',
+    trusted: true,
     summary: 'Shared Kilo index (workspace) · 100 blocks',
     root: '/workspace',
     source: 'kilo',
@@ -690,29 +731,563 @@ test('Code row reports status + proxy recovery details, disables unusable button
     ready: true,
   });
   assert.equal(searchBtn.disabled, false);
-  assert.equal(refreshBtn.disabled, true);
+  assert.equal(refreshBtn.disabled, false, 'workspace-wide Kilo DB must allow building a dedicated local folder index');
 
-  input.value = '';
-  searchBtn.dispatch('click');
-  assert.equal(input.value, '/search ');
-  assert.equal(dom.posted.some((msg) => msg.type === 'send'), false);
+  // 4. kilo-skip and kilo-unreadable -> formatted cleanly (NEVER raw kilo-skip/kilo-unreadable) and allow local override build!
+  for (const [srcKind, expectedLabel] of [['kilo-skip', /Shared Kilo \(incompatible/], ['kilo-unreadable', /Shared Kilo \(unreadable\)/]]) {
+    dom.win.dispatchMessage({
+      type: 'codeStatus',
+      trusted: true,
+      summary: 'Incompatible index',
+      root: '/workspace/demo',
+      source: srcKind,
+      foundDim: 1536,
+      indexing: false,
+      proxyUp: true,
+      ready: false,
+    });
+    assert.equal(searchBtn.disabled, true);
+    assert.equal(refreshBtn.disabled, false, `${srcKind} must allow building a local index`);
+    const meta = dom.byId.get('codeMetaLine').textContent;
+    assert.match(meta, expectedLabel);
+    assert.equal(meta.includes(srcKind), false, `UI must never render raw "${srcKind}"`);
+  }
 
-  input.value = 'boom valve';
-  searchBtn.dispatch('click');
-  assert.ok(dom.posted.some((msg) => msg.type === 'send' && msg.text === '/search boom valve'));
-
-  // Local index + proxyUp -> Refresh enabled and posts codeRefresh
+  // 5. indexing: true -> #codeSearch disabled, #codeRefresh switches to Cancel and posts codeCancel!
+  dom.posted.length = 0;
   dom.win.dispatchMessage({
     type: 'codeStatus',
-    summary: 'Not indexed. Refresh builds this folder.',
+    trusted: true,
+    summary: 'Indexing… embedded 2/5 batches',
     root: '/workspace/demo',
     source: 'local',
+    indexing: true,
+    progress: { phase: 'embed', doneBatches: 2, totalBatches: 5, text: 'embedded 2/5 batches' },
+    proxyUp: true,
+    ready: true,
+  });
+  assert.equal(searchBtn.disabled, true, '#codeSearch must be disabled while indexing');
+  assert.equal(refreshBtn.disabled, false);
+  assert.equal(refreshBtn.textContent, 'Cancel');
+  refreshBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'codeCancel'));
+
+  // 6. Local index + proxyUp -> two-step confirm on Build Index/Re-index and Clear Local Index
+  dom.posted.length = 0;
+  dom.win.dispatchMessage({
+    type: 'codeStatus',
+    trusted: true,
+    summary: '42 blocks · updated 2026-12-27',
+    root: '/workspace/demo',
+    source: 'local',
+    hasLocalIndex: true,
     indexing: false,
     proxyUp: true,
-    ready: false,
+    ready: true,
+    canBuildLocal: true,
+    canClearLocal: true,
   });
-  assert.equal(refreshBtn.disabled, false);
-  assert.equal(searchBtn.disabled, true);
+  assert.equal(refreshBtn.textContent, 'Re-index');
   refreshBtn.dispatch('click');
-  assert.ok(dom.posted.some((msg) => msg.type === 'codeRefresh'));
+  assert.equal(refreshBtn.textContent, 'Confirm re-index', 'first click must arm two-step confirm');
+  assert.equal(dom.posted.some((m) => m.type === 'codeRefresh'), false);
+  refreshBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'codeRefresh' && m.forceLocal === true));
+
+  dom.posted.length = 0;
+  clearBtn.dispatch('click');
+  assert.equal(clearBtn.textContent, 'Confirm clear');
+  assert.equal(dom.posted.some((m) => m.type === 'codeClearLocal'), false);
+  clearBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'codeClearLocal'));
+
+  // 7. Inline semantic search decoupled from #input draft + structured clickable file:line results!
+  dom.posted.length = 0;
+  input.value = 'my untouched composer draft';
+  searchInp.value = 'authentication handler';
+  searchSubmit.dispatch('click');
+  assert.equal(input.value, 'my untouched composer draft', 'inline search must never touch #input draft');
+  assert.equal(searchSubmit.disabled, true);
+  assert.equal(searchSubmit.textContent, 'Searching…');
+  assert.ok(dom.posted.some((m) => m.type === 'codeSearch' && m.question === 'authentication handler'));
+
+  dom.win.dispatchMessage({
+    type: 'codeSearchResults',
+    ok: true,
+    question: 'authentication handler',
+    results: [{ score: 0.912, file: 'lib/auth.js', startLine: 42, endLine: 55, preview: 'function verifyToken() {' }],
+    notice: '0.912  lib/auth.js:42-55',
+  });
+  assert.equal(searchSubmit.disabled, false);
+  assert.equal(searchSubmit.textContent, 'Search');
+  const pathBtn = dom.byId.get('codeSearchResults').querySelector('.code-result-path');
+  assert.ok(pathBtn && pathBtn.textContent === 'lib/auth.js:42-55');
+  dom.posted.length = 0;
+  pathBtn.dispatch('click');
+  assert.ok(dom.posted.some((m) => m.type === 'openFile' && m.path === 'lib/auth.js' && m.line === 42));
+});
+
+test('semantic v0.8.4: proxyHealth memo/coalescing/fresh via cfg.fetchImpl, runProcess timeout escalation + AbortSignal, beginIndex+dispose lock unlink, indexNameFor slash/dot normalization, resolveNodeBin, startProxy/stopProxy identity, and codeIndex stale drops', async () => {
+  const { createCodeIndexController } = require('../lib/code-index');
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84-ws-'));
+  const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84-idx-'));
+  const kiloRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84-kilo-'));
+
+  try {
+    // 1. indexNameFor slash-collision (a/b vs a-b) & dot-folder (.github) normalization
+    fs.mkdirSync(path.join(ws, 'a', 'b'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'a-b'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.github'), { recursive: true });
+    const abSlash = semantic.indexNameFor(path.join(ws, 'a', 'b'), ws);
+    const abDash = semantic.indexNameFor(path.join(ws, 'a-b'), ws);
+    const dotDir = semantic.indexNameFor(path.join(ws, '.github'), ws);
+    assert.equal(abSlash.ok, true);
+    assert.equal(abDash.ok, true);
+    assert.equal(dotDir.ok, true);
+    assert.notEqual(abSlash.name, abDash.name, 'a/b and a-b must not collide');
+    assert.equal(abSlash.relPosix, 'a/b');
+    assert.equal(dotDir.name.startsWith('.'), false, 'dot-folder index name must not start with "."');
+
+    // 2. proxyHealth memo, in-flight coalescing, and fresh: true bypass via cfg.fetchImpl
+    let fetchCalls = 0;
+    let releaseFetch = null;
+    const healthClient = createSemanticClient({
+      workspaceRoot: ws,
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        if (releaseFetch) await releaseFetch;
+        return {
+          ok: true,
+          json: async () => ({
+            ok: true,
+            model: 'qwen/qwen3-embedding-8b',
+            dim: 1024,
+            cached: 12345,
+            cacheBackend: 'sqlite',
+            pid: 4242,
+            uptimeSec: 99.5,
+            migrating: false,
+          }),
+        };
+      },
+    });
+    let unlockFetch;
+    releaseFetch = new Promise((r) => { unlockFetch = r; });
+    const [h1, h2] = await Promise.all([
+      healthClient.proxyHealth(),
+      healthClient.proxyHealth(),
+      Promise.resolve().then(() => unlockFetch()),
+    ]);
+    releaseFetch = null;
+    assert.equal(fetchCalls, 1, 'concurrent proxyHealth calls must coalesce into 1 fetch');
+    assert.equal(h1.up, true);
+    assert.equal(h1.model, 'qwen/qwen3-embedding-8b');
+    assert.equal(h1.cached, 12345);
+    assert.equal(h1.cacheBackend, 'sqlite');
+    assert.equal(h2.pid, 4242);
+
+    // Memo hit avoids second fetch
+    await healthClient.proxyHealthy();
+    assert.equal(fetchCalls, 1, 'memoized proxyHealthy must reuse cached result within 15s');
+    // fresh: true bypasses memo
+    await healthClient.proxyHealth({ fresh: true });
+    assert.equal(fetchCalls, 2, 'fresh: true must bypass 15s proxyHealth memo');
+    await healthClient.dispose();
+
+    // 3. resolveNodeBin honors SEMANTIC_NODE env var
+    const fakeNode = path.join(ws, 'fake-node');
+    fs.writeFileSync(fakeNode, '#!/bin/sh\n');
+    const prevNodeEnv = process.env.SEMANTIC_NODE;
+    try {
+      process.env.SEMANTIC_NODE = fakeNode;
+      const nodeClient = createSemanticClient({ workspaceRoot: ws });
+      assert.equal(await nodeClient.resolveNodeBin(), fakeNode);
+      await nodeClient.dispose();
+    } finally {
+      if (prevNodeEnv === undefined) delete process.env.SEMANTIC_NODE;
+      else process.env.SEMANTIC_NODE = prevNodeEnv;
+    }
+
+    // 4. runProcess timeout SIGTERM -> SIGKILL escalation & AbortSignal
+    let spawnedProc = null;
+    const escClient = createSemanticClient({
+      workspaceRoot: ws,
+      spawn: () => {
+        spawnedProc = makeFakeProc();
+        return spawnedProc;
+      },
+    });
+    const toRes = await escClient.runProcess('node', ['hang.js'], {
+      cwd: ws,
+      timeoutMs: 25,
+      killGraceMs: 25,
+    });
+    assert.equal(toRes.ok, false);
+    assert.equal(toRes.timedOut, true);
+    assert.ok(spawnedProc.killSigs.includes('SIGTERM') && spawnedProc.killSigs.includes('SIGKILL'), `expected SIGTERM->SIGKILL, got ${JSON.stringify(spawnedProc.killSigs)}`);
+
+    const ac = new AbortController();
+    const abortP = escClient.runProcess('node', ['hang2.js'], {
+      cwd: ws,
+      timeoutMs: 0,
+      killGraceMs: 25,
+      signal: ac.signal,
+    });
+    await waitFor(() => spawnedProc && spawnedProc.killSigs.length === 0);
+    ac.abort();
+    const abortRes = await abortP;
+    assert.equal(abortRes.aborted, true);
+    assert.ok(spawnedProc.killSigs.includes('SIGTERM'));
+    await escClient.dispose();
+
+    // 5. beginIndex() + dispose() terminates running child AND unlinks .refresh.lock!
+    const fakeTool = path.join(ws, 'fake_semantic.py');
+    fs.writeFileSync(fakeTool, '# stub\n');
+    let idxChild = null;
+    const lockClient = createSemanticClient({
+      workspaceRoot: ws,
+      toolPath: fakeTool,
+      indexRoot: indexes,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+      spawn: () => {
+        idxChild = makeFakeProc();
+        idxChild.pid = 0;
+        const origKill = idxChild.kill.bind(idxChild);
+        idxChild.kill = (sig) => {
+          origKill(sig);
+          if (sig === 'SIGTERM') {
+            setImmediate(() => {
+              idxChild.signalCode = 'SIGTERM';
+              idxChild.emit('exit', null, 'SIGTERM');
+              idxChild.emit('close', null, 'SIGTERM');
+            });
+          }
+          return true;
+        };
+        return idxChild;
+      },
+    });
+    const lockPath = path.join(indexes, '.refresh.lock');
+    const begun = await lockClient.beginIndex(ws, ws, { forceLocal: true });
+    assert.equal(begun.ok, true);
+    await waitFor(() => idxChild !== null && fs.existsSync(lockPath));
+    await lockClient.dispose();
+    assert.equal(fs.existsSync(lockPath), false, 'awaiting semantic.dispose() must unlink .refresh.lock');
+    await begun.promise;
+
+    // 6. 0-row Kilo DB classified as kilo-empty (ready: false) + explicit kiloDb & --prefix subfolder query
+    const wsHash = semantic.pathHash(ws);
+    const subDir = path.join(ws, 'a', 'b');
+    const kiloDbName = `workspace-${wsHash}-cfg`;
+    fs.mkdirSync(path.join(kiloRoot, kiloDbName, 'vector.lance'), { recursive: true });
+    const kClient = createSemanticClient({
+      workspaceRoot: ws,
+      kiloRoot,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    });
+    const emptyDesc = await kClient.describeTarget(subDir, ws, {
+      kiloInspect: async () => ({ dim: 1024, blocks: 0, compatible: true, ready: false }),
+    });
+    assert.equal(emptyDesc.ready, false);
+    assert.equal(emptyDesc.source, 'kilo-empty');
+
+    let capturedSearchOpts = null;
+    const subQuery = await kClient.queryIndex(subDir, ws, 'find symbol', {
+      kiloDb: kiloDbName,
+      limit: 12,
+      minScore: 0.42,
+      kiloInspect: async () => ({ dim: 1024, blocks: 500, compatible: true, ready: true, dbName: kiloDbName }),
+      kiloSearch: async (root, q, opts) => {
+        capturedSearchOpts = { root, q, opts };
+        return '0.810  a/b/file.js:10-20\n       const x = 1;\n';
+      },
+    });
+    assert.equal(subQuery.ok, true);
+    assert.equal(capturedSearchOpts.opts.prefix, 'a/b', 'workspace Kilo DB query from subfolder must pass --prefix');
+    assert.equal(capturedSearchOpts.opts.dbName, kiloDbName);
+    assert.equal(capturedSearchOpts.opts.limit, 12);
+    assert.equal(capturedSearchOpts.opts.minScore, 0.42);
+    assert.equal(subQuery.results.length, 1);
+    assert.equal(subQuery.results[0].file, 'a/b/file.js');
+    assert.equal(subQuery.results[0].startLine, 10);
+    await kClient.dispose();
+
+    // 7. stopProxy refuses non-proxy process identity; kills verified proxy PID
+    const killedPids = [];
+    const badStopClient = createSemanticClient({
+      workspaceRoot: ws,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true, pid: 55555 }) }),
+      readCmdline: async () => '/usr/bin/node unrelated-server.js',
+      kill: (pid, sig) => killedPids.push([pid, sig]),
+    });
+    const refused = await badStopClient.stopProxy({ waitMs: 250 });
+    assert.equal(refused.ok, false);
+    assert.match(refused.notice, /identity did not match/i);
+    assert.equal(killedPids.length, 0);
+    await badStopClient.dispose();
+
+    let proxyAlive = true;
+    const goodStopClient = createSemanticClient({
+      workspaceRoot: ws,
+      fetchImpl: async () => (proxyAlive
+        ? { ok: true, json: async () => ({ ok: true, pid: 55556 }) }
+        : { ok: false }),
+      readCmdline: async () => 'python3 /workspace/.agent-tools/semantic-search/embedding-proxy/proxy.py',
+      kill: (pid, sig) => {
+        killedPids.push([pid, sig]);
+        proxyAlive = false;
+      },
+    });
+    const stopped = await goodStopClient.stopProxy({ waitMs: 500 });
+    assert.equal(stopped.ok, true);
+    assert.deepEqual(killedPids, [[55556, 'SIGTERM']]);
+    await goodStopClient.dispose();
+
+    // 8. codeIndex stale statusSeq drops & post-dispose suppression
+    const postedStatuses = [];
+    const postedNotices = [];
+    let releaseFirstDescribe = null;
+    let callNum = 0;
+    let resolveIndexPromise = null;
+    const ctrl = createCodeIndexController({
+      semantic: {
+        async describeTarget() {
+          callNum += 1;
+          const myNum = callNum;
+          if (myNum === 1) {
+            await new Promise((r) => { releaseFirstDescribe = r; });
+            return { ok: true, proxyUp: false, ready: false, summary: 'STALE-1' };
+          }
+          return { ok: true, proxyUp: true, ready: true, summary: 'FRESH-2', source: 'local', blocks: 9 };
+        },
+        async beginIndex() {
+          return {
+            ok: true,
+            name: 'workspace',
+            notice: 'Started',
+            promise: new Promise((r) => { resolveIndexPromise = r; }),
+          };
+        },
+        isIndexing: () => false,
+        dispose: () => Promise.resolve(),
+      },
+      getCwd: () => ws,
+      getWorkspaceRoot: () => ws,
+      isTrusted: () => true,
+      postCodeStatus: (p) => postedStatuses.push(p),
+      postNotice: (t) => postedNotices.push(t),
+    });
+    const pSlow = ctrl.publishStatus();
+    const pFast = ctrl.publishStatus({ fresh: true });
+    await pFast;
+    releaseFirstDescribe();
+    await pSlow;
+    assert.equal(postedStatuses.length, 1, 'stale earlier publishStatus must be dropped by statusSeq');
+    assert.equal(postedStatuses[0].summary, 'FRESH-2');
+
+    await ctrl.refresh({ forceLocal: true });
+    postedStatuses.length = 0;
+    postedNotices.length = 0;
+    await ctrl.dispose();
+    // Late promise settlement after dispose() MUST be suppressed!
+    resolveIndexPromise({ ok: true, notice: 'LATE NOTICE AFTER DISPOSE' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(postedNotices.length, 0, 'post-dispose index promise settlement must be suppressed');
+    assert.equal(postedStatuses.length, 0, 'post-dispose status broadcast must be suppressed');
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(indexes, { recursive: true, force: true });
+    fs.rmSync(kiloRoot, { recursive: true, force: true });
+  }
+});
+
+test('semantic v0.8.4 review fixes: strict matchesProxyIdentity, health {ok:false}, startProxy single-flight, custom indexRoot/proxyUrl env, collections default kind, subfolder explicit kiloDb prefix, fresh-probe preservation, and inline search disconnect reset', async () => {
+  const { createCodeIndexController } = require('../lib/code-index');
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84r-ws-'));
+  const sub = path.join(ws, 'subpkg');
+  const indexes = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84r-idx-'));
+  const kiloRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-sem84r-kilo-'));
+  fs.mkdirSync(sub, { recursive: true });
+
+  try {
+    // 1. matchesProxyIdentity rejects substring / flag / wrong-dir impersonation
+    const scriptPath = '/workspace/.agent-tools/semantic-search/embedding-proxy/proxy.py';
+    assert.equal(semantic.matchesProxyIdentity(`python3 ${scriptPath}`, scriptPath), true);
+    assert.equal(semantic.matchesProxyIdentity(`/usr/bin/env python3 -u ${scriptPath} 8311`, scriptPath), true);
+    assert.equal(semantic.matchesProxyIdentity('python3 embedding-proxy/proxy.py', scriptPath), true);
+    assert.equal(semantic.matchesProxyIdentity('python3 proxy.py', scriptPath), true);
+    assert.equal(semantic.matchesProxyIdentity('python3 /tmp/other/my_proxy.py', scriptPath), false);
+    assert.equal(semantic.matchesProxyIdentity('python3 /tmp/proxy.py', scriptPath), false);
+    assert.equal(semantic.matchesProxyIdentity('python3 -c "# proxy.py"', scriptPath), false);
+
+    // 2. proxyHealth treats HTTP 200 { ok: false } as down
+    const badHealthClient = createSemanticClient({
+      workspaceRoot: ws,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ ok: false, model: 'x', dim: 1024 }) }),
+    });
+    const bh = await badHealthClient.proxyHealth({ fresh: true });
+    assert.equal(bh.up, false);
+    assert.equal(bh.ok, false);
+    await badHealthClient.dispose();
+
+    // 3. startProxy single-flight coalescing prevents duplicate spawns on concurrent clicks
+    const fakeProxy = path.join(ws, 'proxy.py');
+    fs.writeFileSync(fakeProxy, '# stub\n');
+    let proxySpawnCount = 0;
+    let healthyAfter = false;
+    const sfClient = createSemanticClient({
+      workspaceRoot: ws,
+      proxyScript: fakeProxy,
+      proxyLogPath: path.join(ws, 'proxy.log'),
+      fetchImpl: async () => (healthyAfter ? { ok: true, json: async () => ({ ok: true, pid: 1234 }) } : { ok: false }),
+      spawn: () => {
+        proxySpawnCount += 1;
+        setTimeout(() => { healthyAfter = true; }, 40);
+        const p = makeFakeProc();
+        p.unref = () => {};
+        return p;
+      },
+    });
+    const [r1, r2] = await Promise.all([sfClient.startProxy({ waitMs: 500 }), sfClient.startProxy({ waitMs: 500 })]);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(proxySpawnCount, 1, 'concurrent startProxy calls must coalesce into 1 spawn');
+    await sfClient.dispose();
+
+    // 4. clearLocalIndex forwards custom SEMANTIC_INDEX_ROOT and EMBEDDING_PROXY_URL in child env
+    const fakeTool = path.join(ws, 'semantic_search.py');
+    fs.writeFileSync(fakeTool, '# stub\n');
+    let capturedEnv = null;
+    const envClient = createSemanticClient({
+      workspaceRoot: ws,
+      toolPath: fakeTool,
+      indexRoot: indexes,
+      proxyUrl: 'http://127.0.0.1:18311',
+      spawn: (_bin, _args, opts) => {
+        capturedEnv = opts && opts.env;
+        const p = makeFakeProc();
+        setImmediate(() => {
+          p.stdout.emit('data', 'cleared: workspace\n');
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        });
+        return p;
+      },
+    });
+    const cleared = await envClient.clearLocalIndex(ws, ws);
+    assert.equal(cleared.ok, true);
+    assert.equal(capturedEnv.SEMANTIC_INDEX_ROOT, indexes);
+    assert.equal(capturedEnv.EMBEDDING_PROXY_URL, 'http://127.0.0.1:18311');
+    await envClient.dispose();
+
+    // 5. findKiloIndex accepts collections.json entries omitting `kind` (matching kilo-query.js)
+    const colDb = 'custom-collection-db';
+    fs.mkdirSync(path.join(kiloRoot, colDb, 'vector.lance'), { recursive: true });
+    fs.writeFileSync(path.join(kiloRoot, 'collections.json'), JSON.stringify([
+      { id: 'c1', name: 'MyCol', workspacePath: ws, dbName: colDb },
+    ]));
+    const foundCol = await semantic.findKiloIndex(ws, kiloRoot);
+    assert.ok(foundCol && foundCol.dbName === colDb, 'findKiloIndex must default omitted collection kind to physical');
+
+    // 6. Explicit workspace-wide Kilo DB from subfolder (cwd === workspaceRoot) resolves --prefix & ancestor root!
+    let capturedQueryOpts = null;
+    const subClient = createSemanticClient({
+      workspaceRoot: sub,
+      kiloRoot,
+      fetchImpl: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+    });
+    const descWithWs = await subClient.describeTarget(sub, sub, {
+      kiloDb: colDb,
+      kiloDbWorkspacePath: ws,
+      kiloInspect: async () => ({ dim: 1024, blocks: 200, compatible: true, ready: true, dbName: colDb }),
+    });
+    assert.equal(descWithWs.ready, true);
+    assert.equal(descWithWs.scope, 'workspace');
+    assert.equal(descWithWs.prefix, 'subpkg');
+    assert.equal(fs.realpathSync(descWithWs.root), fs.realpathSync(ws));
+
+    const ctrlSub = createCodeIndexController({
+      semantic: {
+        describeTarget: (a, b, d) => subClient.describeTarget(a, b, {
+          ...d,
+          kiloInspect: async () => ({ dim: 1024, blocks: 200, compatible: true, ready: true, dbName: colDb }),
+        }),
+        listKiloDatabases: async () => ({
+          ok: true,
+          databases: [{ dbName: colDb, dim: 1024, blocks: 200, compatible: true, ready: true, workspacePath: ws }],
+        }),
+        queryIndex: (a, b, q, d) => subClient.queryIndex(a, b, q, {
+          ...d,
+          kiloInspect: async () => ({ dim: 1024, blocks: 200, compatible: true, ready: true, dbName: colDb }),
+          kiloSearch: async (rootArg, _q, o) => {
+            capturedQueryOpts = { root: rootArg, opts: o };
+            return '0.880  subpkg/index.js:5-10\n       export {};\n';
+          },
+        }),
+        isIndexing: () => false,
+        dispose: () => subClient.dispose(),
+      },
+      getCwd: () => sub,
+      getWorkspaceRoot: () => sub,
+      isTrusted: () => true,
+      getConfig: () => ({ source: 'auto', kiloDb: colDb, autoHint: 'first-turn', searchLimit: 8, searchMinScore: 0.35 }),
+    });
+    const stSub = await ctrlSub.publishStatus({ fresh: true });
+    assert.equal(stSub.prefix, 'subpkg');
+    assert.equal(fs.realpathSync(stSub.root), fs.realpathSync(ws));
+    await ctrlSub.search('find export', { inline: true });
+    assert.equal(capturedQueryOpts.opts.prefix, 'subpkg');
+    assert.equal(capturedQueryOpts.opts.dbName, colDb);
+    await ctrlSub.dispose();
+
+    // 7. Non-fresh publishStatus superseding an in-flight fresh probe preserves fresh: true!
+    const freshFlags = [];
+    let releaseProbe1 = null;
+    const freshCtrl = createCodeIndexController({
+      semantic: {
+        async describeTarget(_a, _b, d) {
+          freshFlags.push(Boolean(d && d.freshProxy));
+          if (freshFlags.length === 1) {
+            await new Promise((r) => { releaseProbe1 = r; });
+          }
+          return { ok: true, proxyUp: true, ready: true, summary: 'ok' };
+        },
+        isIndexing: () => false,
+        dispose: () => Promise.resolve(),
+      },
+      getCwd: () => ws,
+      getWorkspaceRoot: () => ws,
+      isTrusted: () => true,
+    });
+    const p1 = freshCtrl.publishStatus({ fresh: true });
+    const p2 = freshCtrl.publishStatus({ fresh: false });
+    await p2;
+    releaseProbe1();
+    await p1;
+    assert.deepEqual(freshFlags, [true, true], 'non-fresh publishStatus superseding a fresh probe must preserve fresh: true');
+    await freshCtrl.dispose();
+
+    // 8. Inline search resets Searching… state cleanly on SSE disconnect (_disconnected: true)
+    const dom = makeMinimalDom([
+      'transcript', 'srStatus', ['input', 'textarea'], ['send', 'button'], ['stop', 'button'],
+      ['modelSelect', 'select'], ['modeSelect', 'select'], 'sessionLabel', 'cwdLabel',
+      'statsLabel', 'authDot', 'hint', 'queueRow', 'codeBlock', 'codeSummary', 'codeBody',
+      ['codeToggle', 'button'], ['codeSearch', 'button'], ['codeSearchInput', 'input'],
+      ['codeSearchSubmit', 'button'], 'codeSearchResults',
+    ]);
+    const chatSrc = fs.readFileSync(path.join(__dirname, '../media/chat.js'), 'utf8');
+    vm.runInNewContext(chatSrc, dom.sandbox, { filename: 'media/chat.js' });
+    dom.win.dispatchMessage({ type: 'codeStatus', trusted: true, proxyUp: true, ready: true, indexing: false, summary: 'Ready' });
+    dom.byId.get('codeSearchInput').value = 'disconnect test';
+    dom.byId.get('codeSearchSubmit').dispatch('click');
+    assert.equal(dom.byId.get('codeSearchSubmit').textContent, 'Searching…');
+    assert.equal(dom.byId.get('codeSearchSubmit').disabled, true);
+    dom.win.dispatchMessage({ type: 'state', state: { busy: false, _disconnected: true } });
+    assert.equal(dom.byId.get('codeSearchSubmit').textContent, 'Search');
+    assert.equal(dom.byId.get('codeSearchSubmit').disabled, false);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(indexes, { recursive: true, force: true });
+    fs.rmSync(kiloRoot, { recursive: true, force: true });
+  }
 });

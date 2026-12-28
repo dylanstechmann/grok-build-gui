@@ -358,6 +358,96 @@ test('web/public/bridge.js: passes noopener,noreferrer on window.open, surfaces 
   assert.equal(dispatched.filter((d) => d.event && /Reconnected/.test(d.event.text)).length, 1);
 });
 
+test('web/public/bridge.js v0.8.4: single-use ticket closes on readyState=0 error, policy 403 avoids duplicate turn_error/pairDialog, and failed codeSearch emits codeSearchResults(ok:false)', async () => {
+  const vm = require('node:vm');
+  const esInstances = [];
+  const dispatched = [];
+  let pairOpened = false;
+  let postResponse = { ok: true, status: 200, json: async () => ({ ok: true }) };
+  let ticketSeq = 0;
+
+  class TicketFakeEventSource {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0; // CONNECTING (standards-compliant initial state)
+      this.closed = false;
+      esInstances.push(this);
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 2;
+    }
+  }
+  class FakeMessageEvent {
+    constructor(_t, init) { this.data = init.data; }
+  }
+
+  const sandbox = {
+    location: { search: '', hash: '#t=tok-ticket-12345678' },
+    URL,
+    URLSearchParams,
+    EventSource: TicketFakeEventSource,
+    MessageEvent: FakeMessageEvent,
+    setTimeout,
+    clearTimeout,
+    localStorage: { getItem: () => null, setItem() {} },
+    sessionStorage: { _m: new Map(), getItem(k) { return this._m.get(k) || null; }, setItem(k, v) { this._m.set(k, String(v)); }, removeItem(k) { this._m.delete(k); } },
+    document: {
+      getElementById: (id) => (id === 'pairDialog'
+        ? { open: false, showModal() { pairOpened = true; this.open = true; }, close() { this.open = false; } }
+        : null),
+    },
+    fetch: async (url) => {
+      if (url === '/api/auth') return { ok: false, status: 500 }; // force token+ticket fallback mode
+      if (url === '/api/events/ticket') {
+        ticketSeq += 1;
+        return { ok: true, status: 200, json: async () => ({ ok: true, ticket: `single-use-ticket-${ticketSeq}-abcdef` }) };
+      }
+      if (url === '/api/auth/session') return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      if (url === '/api/message') return postResponse;
+      return { ok: true, status: 200 };
+    },
+    window: {
+      open: () => {},
+      dispatchEvent: (ev) => dispatched.push(ev.data),
+    },
+  };
+  const src = fs.readFileSync(path.join(ROOT, 'web/public/bridge.js'), 'utf8');
+  vm.runInNewContext(src, sandbox, { filename: 'web/public/bridge.js' });
+  const api = sandbox.window.acquireVsCodeApi();
+
+  await waitFor(() => esInstances.length === 1);
+  assert.match(esInstances[0].url, /ticket=single-use-ticket-1-abcdef/);
+  esInstances[0].readyState = 1;
+  esInstances[0].onopen();
+
+  // 1. Policy HTTP 403 (`code: 'mode_locked'`) while SSE open MUST NOT open pairDialog or emit duplicate Retry turn_error
+  dispatched.length = 0;
+  postResponse = {
+    ok: false,
+    status: 403,
+    json: async () => ({ ok: false, code: 'mode_locked', error: 'Permission mode is locked to "plan" by --mode.' }),
+  };
+  api.postMessage({ type: 'send', text: '/always-approve' });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(pairOpened, false, 'policy 403 must not open #pairDialog');
+  assert.equal(dispatched.some((d) => d.type === 'event' && d.event.kind === 'turn_error'), false, 'policy 403 over live SSE must not emit bogus Retry turn_error');
+
+  // 2. Failed POST /api/message for codeSearch emits codeSearchResults(ok:false) so UI never freezes on Searching…
+  dispatched.length = 0;
+  postResponse = { ok: false, status: 500, json: async () => ({ ok: false, error: 'Search backend error' }) };
+  api.postMessage({ type: 'codeSearch', question: 'find router' });
+  await waitFor(() => dispatched.some((d) => d.type === 'codeSearchResults' && d.ok === false));
+  const sr = dispatched.find((d) => d.type === 'codeSearchResults');
+  assert.equal(sr.question, 'find router');
+  assert.match(sr.notice, /Search backend error/);
+
+  // 3. Single-use ticket EventSource closes immediately on error even when readyState === 0 (CONNECTING)
+  esInstances[0].readyState = 0;
+  esInstances[0].onerror();
+  assert.equal(esInstances[0].closed, true, 'single-use ticket EventSource must close immediately on error even at readyState=0');
+});
+
 test('web/server.js: restores sessionStats on restart, clears stale --resume, handles HEAD without body, allows https loopback origin, rejects >1MB POST cleanly, and handles exit-0 result errors', async () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web3-home-'));
   const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-web3-cwd-'));

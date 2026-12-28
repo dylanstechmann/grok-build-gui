@@ -442,9 +442,12 @@ function renderHistoryEntries(entries) {
     const title = document.createElement('div');
     title.className = 'history-title';
     title.textContent = entryTitle;
+    title.title = entryTitle;
     const meta = document.createElement('div');
     meta.className = 'history-meta';
-    meta.textContent = `${formatRelativeTime(e.updatedAt)}${e.preview ? ' · ' + e.preview : ''}`;
+    const metaText = `${formatRelativeTime(e.updatedAt)}${e.preview ? ' · ' + e.preview : ''}`;
+    meta.textContent = metaText;
+    meta.title = metaText;
     const actions = document.createElement('div');
     actions.className = 'history-actions';
 
@@ -818,24 +821,25 @@ function diffInfo(name, args) {
   return null;
 }
 
-function makeOpenFileButton(filePath, extraClass) {
+function makeOpenFileButton(filePath, extraClass, lineNum) {
   const canOpen = !(state.capabilities && state.capabilities.openFile === false);
+  const labelTarget = lineNum ? `${filePath}:${lineNum}` : filePath;
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = extraClass ? `diffopen ${extraClass}` : 'diffopen';
   btn.textContent = canOpen ? 'Open file' : 'Copy path';
-  btn.title = canOpen ? `Open ${filePath}` : `Copy path ${filePath}`;
-  btn.setAttribute('aria-label', canOpen ? `Open file ${filePath}` : `Copy path ${filePath}`);
+  btn.title = canOpen ? `Open ${labelTarget}` : `Copy path ${labelTarget}`;
+  btn.setAttribute('aria-label', canOpen ? `Open file ${labelTarget}` : `Copy path ${labelTarget}`);
   btn.addEventListener('click', () => {
     if (canOpen) {
-      post({ type: 'openFile', path: filePath });
+      post({ type: 'openFile', path: filePath, ...(lineNum ? { line: lineNum } : {}) });
     } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(filePath).then(() => {
+      navigator.clipboard.writeText(labelTarget).then(() => {
         btn.textContent = 'Copied';
         setTimeout(() => { btn.textContent = 'Copy path'; }, 1200);
-      }).catch(() => post({ type: 'openFile', path: filePath }));
+      }).catch(() => post({ type: 'openFile', path: filePath, ...(lineNum ? { line: lineNum } : {}) }));
     } else {
-      post({ type: 'openFile', path: filePath });
+      post({ type: 'openFile', path: filePath, ...(lineNum ? { line: lineNum } : {}) });
     }
   });
   return btn;
@@ -862,32 +866,66 @@ function toolCard(id, name, args) {
     const pathEl = document.createElement('span');
     pathEl.className = 'diffpath';
     pathEl.textContent = d.file || '(unknown file)';
+    if (d.file) pathEl.title = d.file;
     head.appendChild(pathEl);
     if (d.file) head.appendChild(makeOpenFileButton(d.file));
     wrap.appendChild(head);
     const body = document.createElement('div');
     body.className = 'diffbody';
+    body.setAttribute('tabindex', '0');
+    body.setAttribute('role', 'region');
+    body.setAttribute('aria-label', d.file ? `File diff for ${d.file}` : 'File diff');
+    const oldLines = (d.oldS != null && d.oldS !== '') ? d.oldS.split('\n') : [];
+    const contentLines = d.content != null ? d.content.split('\n') : null;
+    const newLines = (contentLines == null && d.newS != null) ? d.newS.split('\n') : [];
+    const isTruncated = oldLines.length > 20
+      || (contentLines && contentLines.length > 15)
+      || newLines.length > 20;
+    const totalHidden = Math.max(0, oldLines.length - 20)
+      + (contentLines ? Math.max(0, contentLines.length - 15) : Math.max(0, newLines.length - 20));
+    let expanded = false;
+
     const addLine = (text, cls) => {
       const l = document.createElement('div');
       l.className = cls;
       l.textContent = text;
       body.appendChild(l);
     };
-    if (d.oldS != null && d.oldS !== '') {
-      const oldLines = d.oldS.split('\n');
-      for (const line of oldLines.slice(0, 20)) addLine('- ' + line, 'del');
-      if (oldLines.length > 20) addLine('- … ' + (oldLines.length - 20) + ' more lines', 'del muted');
-    }
-    if (d.content != null) {
-      const lines = d.content.split('\n');
-      for (const line of lines.slice(0, 15)) addLine('+ ' + line, 'add');
-      if (lines.length > 15) addLine('+ … ' + (lines.length - 15) + ' more lines', 'add muted');
-    } else if (d.newS != null) {
-      const newLines = d.newS.split('\n');
-      for (const line of newLines.slice(0, 20)) addLine('+ ' + line, 'add');
-      if (newLines.length > 20) addLine('+ … ' + (newLines.length - 20) + ' more lines', 'add muted');
-    }
+    const renderDiffLines = () => {
+      body.textContent = '';
+      if (oldLines.length) {
+        const shown = expanded ? oldLines : oldLines.slice(0, 20);
+        for (const line of shown) addLine('- ' + line, 'del');
+        if (!expanded && oldLines.length > 20) addLine('- … ' + (oldLines.length - 20) + ' more lines', 'del muted');
+      }
+      if (contentLines != null) {
+        const shown = expanded ? contentLines : contentLines.slice(0, 15);
+        for (const line of shown) addLine('+ ' + line, 'add');
+        if (!expanded && contentLines.length > 15) addLine('+ … ' + (contentLines.length - 15) + ' more lines', 'add muted');
+      } else if (newLines.length) {
+        const shown = expanded ? newLines : newLines.slice(0, 20);
+        for (const line of shown) addLine('+ ' + line, 'add');
+        if (!expanded && newLines.length > 20) addLine('+ … ' + (newLines.length - 20) + ' more lines', 'add muted');
+      }
+    };
+    renderDiffLines();
     wrap.appendChild(body);
+    if (isTruncated) {
+      const expandBtn = document.createElement('button');
+      expandBtn.type = 'button';
+      expandBtn.className = 'diff-expand';
+      expandBtn.setAttribute('aria-expanded', 'false');
+      expandBtn.textContent = `Show ${totalHidden} more line${totalHidden === 1 ? '' : 's'}`;
+      expandBtn.addEventListener('click', () => {
+        expanded = !expanded;
+        expandBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+        expandBtn.textContent = expanded
+          ? 'Show fewer lines'
+          : `Show ${totalHidden} more line${totalHidden === 1 ? '' : 's'}`;
+        renderDiffLines();
+      });
+      wrap.appendChild(expandBtn);
+    }
     card.appendChild(wrap);
   } else {
     const argsEl = card.querySelector('.toolargs');
@@ -926,6 +964,9 @@ function finishTool(ev) {
     const summary = document.createElement('summary');
     summary.textContent = failed ? 'error output' : 'output';
     const pre = document.createElement('pre');
+    pre.setAttribute('tabindex', '0');
+    pre.setAttribute('role', 'region');
+    pre.setAttribute('aria-label', failed ? 'Tool error output' : 'Tool output');
     pre.textContent = ev.result;
     details.append(summary, pre);
     card.appendChild(details);
@@ -1001,10 +1042,83 @@ function addError(message, action, retryPrompt) {
   scrollDown();
 }
 
-function addNotice(text) {
+function parseSearchLinesClient(text) {
+  const raw = String(text || '');
+  if (!raw.trim()) return [];
+  const lines = raw.split(/\r?\n/);
+  const items = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^(-?\d+(?:\.\d+)?)\s+(.+?):(\d+)(?:-(\d+))?\s*$/);
+    if (!m) continue;
+    const score = Number(m[1]);
+    const file = String(m[2] || '').trim();
+    const startLine = Math.max(1, Number(m[3]) || 1);
+    const endLine = Math.max(startLine, Number(m[4]) || startLine);
+    let preview = '';
+    if (i + 1 < lines.length && /^\s{2,}\S/.test(lines[i + 1]) && !/^-?\d+(?:\.\d+)?\s+.+?:\d+/.test(lines[i + 1])) {
+      preview = lines[i + 1].trim();
+      i += 1;
+    }
+    items.push({ score: Number.isFinite(score) ? score : 0, file, startLine, endLine, preview });
+  }
+  return items;
+}
+
+function buildSearchResultRow(item) {
+  const row = document.createElement('div');
+  row.className = 'code-result-item';
+  const head = document.createElement('div');
+  head.className = 'code-result-head';
+  const scoreEl = document.createElement('span');
+  scoreEl.className = 'code-result-score';
+  scoreEl.textContent = Number.isFinite(Number(item.score)) ? Number(item.score).toFixed(3) : '0.000';
+  const loc = item.endLine && item.endLine !== item.startLine
+    ? `${item.file}:${item.startLine}-${item.endLine}`
+    : `${item.file}:${item.startLine || 1}`;
+  const canOpen = !(state.capabilities && state.capabilities.openFile === false);
+  const pathBtn = document.createElement('button');
+  pathBtn.type = 'button';
+  pathBtn.className = 'code-result-path';
+  pathBtn.textContent = loc;
+  pathBtn.title = canOpen ? `Open ${loc}` : `Copy ${loc}`;
+  pathBtn.setAttribute('aria-label', canOpen ? `Open ${loc}` : `Copy path ${loc}`);
+  pathBtn.addEventListener('click', () => {
+    if (canOpen) {
+      post({ type: 'openFile', path: item.file, line: item.startLine || 1 });
+    } else if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(`${item.file}:${item.startLine || 1}`).then(() => {
+        pathBtn.textContent = `Copied ${loc}`;
+        setTimeout(() => { pathBtn.textContent = loc; }, 1200);
+      }).catch(() => post({ type: 'openFile', path: item.file, line: item.startLine || 1 }));
+    } else {
+      post({ type: 'openFile', path: item.file, line: item.startLine || 1 });
+    }
+  });
+  head.append(scoreEl, pathBtn);
+  row.appendChild(head);
+  if (item.preview) {
+    const prev = document.createElement('div');
+    prev.className = 'code-result-preview';
+    prev.textContent = item.preview;
+    row.appendChild(prev);
+  }
+  return row;
+}
+
+function addNotice(text, opts) {
   const note = document.createElement('div');
-  note.className = 'notice';
-  note.textContent = text;
+  const parsed = (opts && Array.isArray(opts.results) && opts.results.length)
+    ? opts.results
+    : ((opts && opts.isSearch) ? parseSearchLinesClient(text) : []);
+  if (parsed.length > 0) {
+    note.className = 'notice notice-search';
+    for (const item of parsed) {
+      note.appendChild(buildSearchResultRow(item));
+    }
+  } else {
+    note.className = (opts && opts.isSearch) ? 'notice notice-search' : 'notice';
+    note.textContent = text;
+  }
   if (!turn) {
     transcriptEl.appendChild(note);
   } else {
@@ -1102,7 +1216,7 @@ function renderEvent(ev) {
       break;
     case 'addNotice':
       clearSendPending();
-      addNotice(ev.text || '');
+      addNotice(ev.text || '', ev);
       break;
     default:
       break;
@@ -1182,7 +1296,8 @@ function codeBlock(raw) {
   const m = raw.match(/^([\w.+#-]*)\r?\n([\s\S]*)$/);
   const lang = m ? m[1] : '';
   const code = (m ? m[2] : raw).replace(/\n$/, '');
-  return `<div class="code"><div class="codehead"><span>${esc(lang || 'text')}</span><button type="button" class="copy">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
+  const label = lang ? `Code block (${lang})` : 'Code block';
+  return `<div class="code"><div class="codehead"><span>${esc(lang || 'text')}</span><button type="button" class="copy">Copy</button></div><pre tabindex="0" role="region" aria-label="${esc(label)}"><code>${esc(code)}</code></pre></div>`;
 }
 
 function md(src) {
@@ -1219,30 +1334,30 @@ function autosize() {
 
 // ---- slash-command suggestions (ARIA combobox + listbox) ----
 const DEFAULT_SLASH_COMMANDS = [
-  { cmd: '/plan', aliases: [], desc: 'Plan the work, then carry it out in this turn', needsArg: false },
-  { cmd: '/deep-planning', aliases: ['/deepplan'], desc: 'Inspect carefully, then finish the work in this turn', needsArg: false },
-  { cmd: '/review', aliases: [], desc: 'Review the current work and fix the problems found', needsArg: false },
-  { cmd: '/review-team', aliases: [], desc: 'Review correctness, security, and tests, then fix clear problems', needsArg: false },
-  { cmd: '/boost', aliases: [], desc: 'Keep working until the task is done or truly blocked', needsArg: false },
-  { cmd: '/search', aliases: [], desc: 'Search the workspace in the local code index', needsArg: true },
-  { cmd: '/mcp', aliases: [], desc: 'List MCP servers configured for Grok', needsArg: false },
-  { cmd: '/context-window', aliases: [], desc: 'Show context window size and usage', needsArg: false },
-  { cmd: '/usage', aliases: ['/cost'], desc: 'Show session token and cost totals', needsArg: false },
-  { cmd: '/settings', aliases: ['/config', '/preferences', '/prefs'], desc: 'Open settings panel', needsArg: false },
-  { cmd: '/history', aliases: [], desc: 'Open conversation history list', needsArg: false },
-  { cmd: '/login', aliases: [], desc: 'Log in or re-authenticate', needsArg: false },
-  { cmd: '/logout', aliases: [], desc: 'Log out', needsArg: false },
-  { cmd: '/privacy', aliases: [], desc: 'Show privacy and data retention info', needsArg: false },
-  { cmd: '/timestamps', aliases: [], desc: 'Set timestamp display (off|minimal|on)', needsArg: true },
-  { cmd: '/always-approve', aliases: ['/yolo'], desc: 'Auto-approve all tool executions', needsArg: false },
-  { cmd: '/auto-review', aliases: ['/auto'], desc: 'Auto-review safe tools', needsArg: false },
-  { cmd: '/multiline', aliases: ['/ml'], desc: 'Show multiline input hint', needsArg: false },
-  { cmd: '/compact', aliases: [], desc: 'Summarize and continue in a fresh session', needsArg: false },
-  { cmd: '/model', aliases: ['/m'], desc: 'Switch model (no arg = list)', needsArg: false },
-  { cmd: '/new', aliases: [], desc: 'Start a new chat', needsArg: false },
-  { cmd: '/export', aliases: ['/md'], desc: 'Export conversation as Markdown', needsArg: false },
-  { cmd: '/effort', aliases: [], desc: 'Set reasoning effort (low|medium|high|xhigh)', needsArg: true },
-  { cmd: '/skills', aliases: [], desc: 'List discovered user-invocable skills', needsArg: false },
+  { cmd: '/plan', aliases: [], desc: 'Plan the work, then carry it out in this turn', argsHint: '[task]', needsArg: false, builtin: true, steerKind: 'plan' },
+  { cmd: '/deep-planning', aliases: ['/deepplan'], desc: 'Inspect carefully, then finish the work in this turn', argsHint: '[task]', needsArg: false, builtin: true, steerKind: 'deep-planning' },
+  { cmd: '/review', aliases: [], desc: 'Review the current work and fix the problems found', argsHint: '[target]', needsArg: false, builtin: true, steerKind: 'review' },
+  { cmd: '/review-team', aliases: [], desc: 'Review correctness, security, and tests, then fix clear problems', argsHint: '[target]', needsArg: false, builtin: true, steerKind: 'review-team' },
+  { cmd: '/boost', aliases: [], desc: 'Keep working until the task is done or truly blocked', argsHint: '[task]', needsArg: false, builtin: true, steerKind: 'boost' },
+  { cmd: '/search', aliases: [], desc: 'Search the workspace in the local code index', argsHint: '<question>', needsArg: true, builtin: true },
+  { cmd: '/mcp', aliases: [], desc: 'List MCP servers configured for Grok', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/context-window', aliases: [], desc: 'Show context window size and usage', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/usage', aliases: ['/cost'], desc: 'Show session token and cost totals', argsHint: '[session-id]', needsArg: false, builtin: true },
+  { cmd: '/settings', aliases: ['/config', '/preferences', '/prefs'], desc: 'Open settings panel', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/history', aliases: [], desc: 'Open conversation history list', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/login', aliases: [], desc: 'Log in or re-authenticate', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/logout', aliases: [], desc: 'Log out', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/privacy', aliases: [], desc: 'Show privacy and data retention info', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/timestamps', aliases: [], desc: 'Set timestamp display (off|minimal|on)', argsHint: '<off|minimal|on>', needsArg: true, builtin: true },
+  { cmd: '/always-approve', aliases: ['/yolo'], desc: 'Auto-approve all tool executions', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/auto-review', aliases: ['/auto'], desc: 'Auto-review safe tools', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/multiline', aliases: ['/ml'], desc: 'Show multiline input hint', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/compact', aliases: [], desc: 'Summarize and continue in a fresh session', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/model', aliases: ['/m'], desc: 'Switch model (no arg = list)', argsHint: '[model-id]', needsArg: false, builtin: true },
+  { cmd: '/new', aliases: [], desc: 'Start a new chat', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/export', aliases: ['/md'], desc: 'Export conversation as Markdown', argsHint: '', needsArg: false, builtin: true },
+  { cmd: '/effort', aliases: [], desc: 'Set reasoning effort (low|medium|high|xhigh)', argsHint: '<low|medium|high|xhigh>', needsArg: true, builtin: true },
+  { cmd: '/skills', aliases: [], desc: 'List discovered user-invocable skills', argsHint: '', needsArg: false, builtin: true },
 ];
 
 let slashMenu = null;
@@ -1262,11 +1377,24 @@ function markSlashPointerActive() {
   }, 500);
 }
 
+function findSlashEntry(cmd) {
+  const low = String(cmd || '').trim().toLowerCase();
+  if (!low) return null;
+  return allSlashCommands().find((c) => c.cmd === low || (Array.isArray(c.aliases) && c.aliases.includes(low))) || null;
+}
+
+function commandAcceptsArgs(entryOrCmd) {
+  const entry = typeof entryOrCmd === 'string' ? findSlashEntry(entryOrCmd) : entryOrCmd;
+  if (!entry) return false;
+  return Boolean(entry.needsArg || (typeof entry.argsHint === 'string' && entry.argsHint.trim()));
+}
+
 function selectSlashCommand(cmd) {
   slashMenuPointerActive = false;
   if (slashPointerResetTimer) { clearTimeout(slashPointerResetTimer); slashPointerResetTimer = null; }
   if (slashBlurTimer) { clearTimeout(slashBlurTimer); slashBlurTimer = null; }
-  inputEl.value = cmd + ' ';
+  const suffix = commandAcceptsArgs(cmd) ? ' ' : '';
+  inputEl.value = cmd + suffix;
   if (cmdPinned) updateSlashMenu();
   else hideSlashMenu({ force: true });
   vscode.setState({ draft: inputEl.value });
@@ -1325,9 +1453,30 @@ function ensureSlashMenu() {
 }
 
 const CMD_SIZES = ['short', 'fit', 'tall'];
-const STEER_CHIPS = new Set(['/plan', '/deep-planning', '/review', '/review-team', '/boost']);
+const STEER_CHIPS = new Set(['/plan', '/deep-planning', '/deepplan', '/review', '/review-team', '/boost']);
+const READ_ONLY_SLASH_RE = /^\/(?:search|usage|cost|context-window)(?:\s|$)/i;
+const ELEVATED_MODES = new Set(['bypassPermissions', 'acceptEdits', 'auto']);
 const PROXY_HEALTH_URL = 'http://127.0.0.1:8311/healthz';
-const PROXY_START_CMD = 'python3 .agent-tools/semantic-search/embedding-proxy/proxy.py';
+const PROXY_START_CMD = '(set -m; python3 /workspace/.agent-tools/semantic-search/embedding-proxy/proxy.py > /tmp/embedding-proxy.log 2>&1 &)';
+
+function syncToggleCue(toggleEl, open) {
+  if (!toggleEl || typeof toggleEl.querySelector !== 'function') return;
+  const cue = toggleEl.querySelector('.mcp-cue');
+  if (cue) cue.textContent = open ? 'Hide' : 'Show';
+}
+
+function isTurnLaunchingSlash(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed.startsWith('/')) return true;
+  if (READ_ONLY_SLASH_RE.test(trimmed)) return false;
+  const firstWs = trimmed.search(/\s/);
+  const cmd = (firstWs === -1 ? trimmed : trimmed.slice(0, firstWs)).toLowerCase();
+  if (STEER_CHIPS.has(cmd)) return true;
+  const entry = findSlashEntry(cmd);
+  if (!entry) return true; // unknown slash falls through to CLI as a turn prompt
+  if (entry.builtin === false || entry.steerKind) return true;
+  return false;
+}
 
 function isNarrowViewport() {
   return typeof window !== 'undefined' && (window.innerWidth || 0) <= 640;
@@ -1348,7 +1497,7 @@ let activeCmdDragCleanup = null;
 
 function cmdHeightBounds() {
   const vh = (typeof window !== 'undefined' && window.innerHeight) || 800;
-  const minH = 100;
+  const minH = vh <= 540 ? 68 : 100;
   const maxH = Math.max(minH + 40, Math.min(500, Math.floor(vh * 0.65)));
   return { minH, maxH };
 }
@@ -1422,6 +1571,7 @@ function syncCmdChrome(open, matchCount) {
     const label = open ? 'Hide commands and skills' : 'Show commands and skills';
     toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     toggle.title = label;
+    syncToggleCue(toggle, open);
   }
   const handle = $('cmdResizeHandle');
   if (handle) {
@@ -1526,8 +1676,9 @@ function updateSlashMenu() {
   } else {
     menu.innerHTML = matches.map((c, idx) => {
       const aliases = Array.isArray(c.aliases) ? c.aliases.filter(Boolean) : [];
+      const argsHtml = c.argsHint ? `<span class="slash-args">${esc(c.argsHint)}</span>` : '';
       const aliasHtml = aliases.length ? `<span class="slash-alias">${esc(aliases.join('  '))}</span>` : '';
-      return `<button type="button" id="slash-opt-${idx}" class="slash-item" role="option" aria-selected="false" data-cmd="${esc(c.cmd)}"><span class="slash-title"><span class="slash-cmd">${esc(c.cmd)}</span>${aliasHtml}</span><span class="slash-desc">${esc(c.desc)}</span></button>`;
+      return `<button type="button" id="slash-opt-${idx}" class="slash-item" role="option" aria-selected="false" data-cmd="${esc(c.cmd)}"><span class="slash-title"><span class="slash-cmd">${esc(c.cmd)}</span>${argsHtml}${aliasHtml}</span><span class="slash-desc">${esc(c.desc)}</span></button>`;
     }).join('');
   }
   menu.classList.remove('hidden');
@@ -1723,6 +1874,13 @@ function sendPrompt() {
     addError('Workspace is untrusted. Trust this workspace in VS Code before running Grok Build CLI.', 'trust', text);
     return;
   }
+  if (READ_ONLY_SLASH_RE.test(text)) {
+    inputEl.value = '';
+    autosize();
+    vscode.setState({ draft: '' });
+    post({ type: 'send', text });
+    return;
+  }
   if (state.busy || sendPending) {
     queuedPrompts.push(text);
     renderQueue();
@@ -1734,7 +1892,7 @@ function sendPrompt() {
   inputEl.value = '';
   autosize();
   vscode.setState({ draft: '' });
-  if (!text.startsWith('/')) {
+  if (isTurnLaunchingSlash(text)) {
     sendPending = true;
     sendPendingTimer = setTimeout(clearSendPending, 2000);
   }
@@ -1827,6 +1985,7 @@ function setMcpOpen(open) {
     const label = open ? 'Hide MCP servers' : 'Show MCP servers';
     toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     toggle.title = label;
+    syncToggleCue(toggle, open);
   }
   const btn = $('mcpBtn');
   if (btn) {
@@ -1963,10 +2122,18 @@ function renderMcpServers(servers, errorText) {
 
 function sendDirectCommand(text) {
   if (!text) return;
+  if (READ_ONLY_SLASH_RE.test(text)) {
+    post({ type: 'send', text });
+    return;
+  }
   if (state.busy || sendPending) {
     queuedPrompts.push(text);
     renderQueue();
     return;
+  }
+  if (isTurnLaunchingSlash(text)) {
+    sendPending = true;
+    sendPendingTimer = setTimeout(clearSendPending, 2000);
   }
   post({ type: 'send', text });
 }
@@ -1999,6 +2166,90 @@ function sendChipCommand(cmd) {
   sendDirectCommand(cmd);
 }
 
+let lastCodeStatus = null;
+let codeBuildArmed = false;
+let codeBuildArmTimer = null;
+let codeClearArmed = false;
+let codeClearArmTimer = null;
+let codeSearchInFlight = false;
+let codeSearchTimer = null;
+
+function clearCodeSearchInFlight() {
+  codeSearchInFlight = false;
+  if (codeSearchTimer) {
+    clearTimeout(codeSearchTimer);
+    codeSearchTimer = null;
+  }
+  const submitBtn = $('codeSearchSubmit');
+  if (submitBtn) {
+    const readyAndUp = Boolean(lastCodeStatus && lastCodeStatus.ready && lastCodeStatus.proxyUp && !lastCodeStatus.indexing && lastCodeStatus.trusted !== false);
+    submitBtn.disabled = !readyAndUp;
+    submitBtn.textContent = 'Search';
+  }
+}
+
+function disarmCodeBuild() {
+  codeBuildArmed = false;
+  if (codeBuildArmTimer) {
+    clearTimeout(codeBuildArmTimer);
+    codeBuildArmTimer = null;
+  }
+}
+
+function disarmCodeClear() {
+  codeClearArmed = false;
+  if (codeClearArmTimer) {
+    clearTimeout(codeClearArmTimer);
+    codeClearArmTimer = null;
+  }
+}
+
+function formatCodeSourceLabel(data) {
+  if (!data || !data.source) return '';
+  switch (data.source) {
+    case 'kilo':
+      if (data.scope === 'workspace') return 'Shared Kilo (workspace)';
+      if (data.scope === 'custom') return 'Shared Kilo (selected DB)';
+      return 'Shared Kilo';
+    case 'kilo-skip':
+      return data.foundDim ? `Shared Kilo (incompatible ${data.foundDim}-dim)` : 'Shared Kilo (incompatible)';
+    case 'kilo-unreadable':
+      return 'Shared Kilo (unreadable)';
+    case 'kilo-empty':
+      return 'Shared Kilo (empty · 0 blocks)';
+    case 'local':
+      return 'Local folder index';
+    case 'off':
+      return 'Off';
+    default:
+      return '';
+  }
+}
+
+function populateKiloDbSelect(sel, databases, selectedDb) {
+  if (!sel) return;
+  const list = Array.isArray(databases) ? databases : [];
+  const chosen = String(selectedDb || '');
+  const sig = list.map((d) => `${d.dbName}:${d.blocks}:${d.ready ? 1 : 0}:${d.compatible ? 1 : 0}`).join('|') + '||' + chosen;
+  if (sel.dataset.sig !== sig) {
+    sel.dataset.sig = sig;
+    let html = '<option value="">Auto (folder / workspace)</option>';
+    const hasChosen = !chosen || list.some((d) => d.dbName === chosen);
+    if (!hasChosen) {
+      html += `<option value="${esc(chosen)}">${esc(chosen)} (configured)</option>`;
+    }
+    for (const db of list) {
+      const tag = !db.compatible
+        ? ` [${db.reason || `${db.dim || '?'}-dim`}]`
+        : (db.blocks <= 0 ? ' [0 blocks]' : ` (${Number(db.blocks).toLocaleString()} blocks)`);
+      const label = db.collectionName ? `${db.collectionName} — ${db.dbName}` : db.dbName;
+      html += `<option value="${esc(db.dbName)}">${esc(label + tag)}</option>`;
+    }
+    sel.innerHTML = html;
+  }
+  if (sel.value !== chosen) sel.value = chosen;
+}
+
 function setCodeOpen(open) {
   if (open) {
     if (isNarrowViewport()) {
@@ -2015,16 +2266,21 @@ function setCodeOpen(open) {
     const label = open ? 'Hide code search' : 'Show code search';
     toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     toggle.title = label;
+    syncToggleCue(toggle, open);
   }
   const body = $('codeBody');
   if (body) {
     if (open) body.removeAttribute('hidden');
     else body.setAttribute('hidden', '');
   }
+  if (open) {
+    post({ type: 'codeStatus', fresh: true });
+  }
 }
 
 function applyCodeStatus(msg) {
   const data = msg || {};
+  lastCodeStatus = data;
   const summary = $('codeSummary');
   const text = String(data.summary || 'Code search');
   if (summary) {
@@ -2034,59 +2290,243 @@ function applyCodeStatus(msg) {
   const proxyUp = Boolean(data.proxyUp);
   const ready = Boolean(data.ready);
   const indexing = Boolean(data.indexing);
-  const isKilo = data.source === 'kilo';
+  const trusted = data.trusted !== false;
+  const requestedSource = data.requestedSource || (state.embeddings && state.embeddings.source) || 'auto';
+  const isKilo = data.source === 'kilo'
+    || data.source === 'kilo-skip'
+    || data.source === 'kilo-unreadable'
+    || data.source === 'kilo-empty';
+  const hasDedicatedReadyKilo = data.source === 'kilo' && data.scope !== 'workspace' && ready;
+  const canBuildLocal = ('canBuildLocal' in data)
+    ? Boolean(data.canBuildLocal)
+    : Boolean(
+      trusted
+      && proxyUp
+      && !indexing
+      && requestedSource !== 'off'
+      && requestedSource !== 'kilo'
+      && data.source !== 'off'
+      && (requestedSource === 'local' || !hasDedicatedReadyKilo)
+    );
+  const hasLocalIndex = Boolean(data.hasLocalIndex || (data.source === 'local' && ready));
+  const canClearLocal = ('canClearLocal' in data)
+    ? Boolean(data.canClearLocal)
+    : Boolean(trusted && hasLocalIndex && !indexing);
 
-  const body = $('codeBody');
-  if (body) {
-    body.textContent = '';
-    const addLine = (str, cls) => {
-      const line = document.createElement('div');
-      line.className = cls ? `code-body-line ${cls}` : 'code-body-line';
-      line.textContent = str;
-      body.appendChild(line);
-    };
-    addLine(text);
-    const metaBits = [];
-    if (data.root) metaBits.push(`Folder: ${data.root}`);
-    if (data.source) {
-      const srcLabel = data.source === 'kilo'
-        ? (data.scope === 'workspace' ? 'Shared Kilo (workspace)' : 'Shared Kilo')
-        : data.source;
-      metaBits.push(`Source: ${srcLabel}`);
+  const srcLabel = formatCodeSourceLabel(data);
+  const metaBits = [];
+  if (data.root) metaBits.push(`Folder: ${data.root}`);
+  if (srcLabel) metaBits.push(`Source: ${srcLabel}`);
+  if (data.dbName && isKilo) metaBits.push(`DB: ${data.dbName}`);
+  if (data.prefix) metaBits.push(`Scope: ${data.prefix}`);
+
+  const proxyCmd = data.proxyStartCmd || PROXY_START_CMD;
+  const detailText = data.detail
+    ? String(data.detail)
+    : (!proxyUp
+      ? `Proxy health: ${PROXY_HEALTH_URL} · Start: ${proxyCmd}`
+      : (!ready && requestedSource !== 'off'
+        ? 'Build Index creates a local index for this folder. Opening this view does not index.'
+        : ''));
+
+  const statusTextEl = $('codeStatusText');
+  const metaLineEl = $('codeMetaLine');
+  const detailLineEl = $('codeDetailLine');
+  const progressLineEl = $('codeProgressLine');
+  if (statusTextEl) {
+    statusTextEl.textContent = text;
+    if (metaLineEl) {
+      metaLineEl.textContent = metaBits.join(' · ');
+      metaLineEl.classList.toggle('hidden', metaBits.length === 0);
     }
-    if (data.blocks > 0) metaBits.push(`${Number(data.blocks).toLocaleString()} blocks`);
-    if (data.indexedAt) metaBits.push(`Updated: ${data.indexedAt}`);
-    if (metaBits.length) addLine(metaBits.join(' · '), 'code-body-meta');
-    if (data.detail) {
-      addLine(String(data.detail), 'code-body-meta');
-    } else if (!proxyUp) {
-      addLine(`Proxy health: ${PROXY_HEALTH_URL} · Start: ${PROXY_START_CMD}`, 'code-body-meta');
-    } else if (!ready) {
-      addLine('Refresh builds an index for this workspace. Opening this view does not index.', 'code-body-meta');
+    if (detailLineEl) {
+      detailLineEl.textContent = detailText;
+      detailLineEl.classList.toggle('hidden', !detailText);
     }
+    if (progressLineEl) {
+      const progText = indexing && data.progress && data.progress.text ? data.progress.text : '';
+      progressLineEl.textContent = progText;
+      progressLineEl.classList.toggle('hidden', !progText);
+    }
+  } else {
+    const body = $('codeBody');
+    if (body) {
+      body.textContent = '';
+      const addLine = (str, cls) => {
+        const line = document.createElement('div');
+        line.className = cls ? `code-body-line ${cls}` : 'code-body-line';
+        line.textContent = str;
+        body.appendChild(line);
+      };
+      addLine(text);
+      if (metaBits.length) addLine(metaBits.join(' · '), 'code-body-meta');
+      if (detailText) addLine(detailText, 'code-body-meta');
+    }
+  }
+
+  const proxyInfoEl = $('codeProxyInfo');
+  if (proxyInfoEl) {
+    const h = data.proxyHealth || {};
+    if (proxyUp) {
+      const bits = ['Proxy: up'];
+      if (h.model) bits.push(h.model);
+      if (h.dim) bits.push(`${h.dim}d`);
+      if (Number.isFinite(Number(h.cached)) && Number(h.cached) > 0) bits.push(`${Number(h.cached).toLocaleString()} cached`);
+      if (h.migrating) bits.push('migrating…');
+      proxyInfoEl.textContent = bits.join(' · ');
+    } else {
+      proxyInfoEl.textContent = `Proxy: down (${PROXY_HEALTH_URL})`;
+    }
+  }
+  if ($('codeStartProxy')) {
+    $('codeStartProxy').disabled = !trusted || proxyUp;
+    $('codeStartProxy').title = !trusted
+      ? 'Trust this workspace before controlling the embedding proxy.'
+      : (proxyUp ? 'Embedding proxy is already running.' : 'Start the local embedding proxy');
+  }
+  if ($('codeStopProxy')) {
+    $('codeStopProxy').disabled = !trusted || !proxyUp;
+    $('codeStopProxy').title = !trusted
+      ? 'Trust this workspace before controlling the embedding proxy.'
+      : (!proxyUp ? 'Embedding proxy is not running.' : 'Stop the local embedding proxy');
+  }
+
+  const srcSel = $('codeSourceSelect');
+  if (srcSel && srcSel.value !== requestedSource) srcSel.value = requestedSource;
+  populateKiloDbSelect($('codeKiloDbSelect'), data.databases, data.kiloDb !== undefined ? data.kiloDb : (state.embeddings && state.embeddings.kiloDb));
+  populateKiloDbSelect($('prefEmbKiloDb'), data.databases, data.kiloDb !== undefined ? data.kiloDb : (state.embeddings && state.embeddings.kiloDb));
+  const hintSel = $('codeAutoHintSelect');
+  const autoHintVal = data.autoHint || (state.embeddings && state.embeddings.autoHint) || 'first-turn';
+  if (hintSel && hintSel.value !== autoHintVal) hintSel.value = autoHintVal;
+  const limitInp = $('codeLimitInput');
+  if (limitInp && data.searchLimit !== undefined && document.activeElement !== limitInp) {
+    limitInp.value = String(data.searchLimit);
+  }
+  const scoreInp = $('codeMinScoreInput');
+  if (scoreInp && data.searchMinScore !== undefined && document.activeElement !== scoreInp) {
+    scoreInp.value = String(data.searchMinScore);
+  }
+
+  const clearBtn = $('codeClearLocal');
+  if (clearBtn) {
+    if (!canClearLocal) disarmCodeClear();
+    clearBtn.disabled = !canClearLocal;
+    if (!codeClearArmed) clearBtn.textContent = 'Clear Local Index';
+    clearBtn.title = canClearLocal
+      ? 'Delete this folder\'s local semantic index (click twice to confirm)'
+      : 'No local folder index to clear.';
   }
 
   const refresh = $('codeRefresh');
   if (refresh) {
-    refresh.disabled = !proxyUp || indexing || isKilo;
-    refresh.title = isKilo
-      ? 'Using the shared Kilo index (not rebuilt here).'
-      : (!proxyUp
-        ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) before refreshing.`
-        : (indexing ? 'Indexing is currently running.' : 'Rebuild the workspace code index. This spends embedding money.'));
+    if (indexing) {
+      disarmCodeBuild();
+      refresh.disabled = false;
+      refresh.textContent = 'Cancel';
+      refresh.title = 'Cancel running code index build';
+    } else {
+      if (!canBuildLocal) disarmCodeBuild();
+      refresh.disabled = !canBuildLocal;
+      if (!codeBuildArmed) {
+        refresh.textContent = hasLocalIndex ? 'Re-index' : 'Build Index';
+      }
+      refresh.title = !trusted
+        ? 'Trust this workspace before building a code index.'
+        : (requestedSource === 'off'
+          ? 'Code search is turned off.'
+          : (requestedSource === 'kilo'
+            ? 'Source is set to Shared Kilo only. Switch Source to Auto or Local to build a local index.'
+            : (hasDedicatedReadyKilo
+              ? 'Using a dedicated shared Kilo index for this folder. Switch Source to Local to build a separate local index.'
+              : (!proxyUp
+                ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) before indexing.`
+                : 'Build or re-index this folder locally (click twice to confirm; spends embedding money).'))));
+    }
   }
+
+  const searchEnabled = Boolean(ready && proxyUp && !indexing && trusted);
   const search = $('codeSearch');
   if (search) {
-    search.disabled = !(ready && proxyUp);
-    search.title = !proxyUp
-      ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) to search.`
-      : (!ready ? 'Build or connect an index before searching.' : 'Search the workspace code index');
+    search.disabled = !searchEnabled;
+    search.title = !trusted
+      ? 'Trust this workspace before searching code.'
+      : (indexing
+        ? 'Wait for indexing to finish before searching.'
+        : (!proxyUp
+          ? `Start the local embedding proxy (${PROXY_HEALTH_URL}) to search.`
+          : (!ready ? 'Build or connect an index before searching.' : 'Search the workspace code index')));
   }
+  const inlineSubmit = $('codeSearchSubmit');
+  if (!searchEnabled && codeSearchInFlight) {
+    clearCodeSearchInFlight();
+  } else if (inlineSubmit) {
+    inlineSubmit.disabled = !searchEnabled || codeSearchInFlight;
+    inlineSubmit.textContent = codeSearchInFlight ? 'Searching…' : 'Search';
+  }
+  const inlineInp = $('codeSearchInput');
+  if (inlineInp) {
+    inlineInp.disabled = !searchEnabled;
+  }
+}
+
+function applyCodeSearchResults(msg) {
+  clearCodeSearchInFlight();
+  const box = $('codeSearchResults');
+  if (!box) return;
+  box.textContent = '';
+  box.classList.remove('hidden');
+  const results = Array.isArray(msg && msg.results) ? msg.results : [];
+  if (results.length > 0) {
+    for (const item of results) {
+      box.appendChild(buildSearchResultRow(item));
+    }
+    return;
+  }
+  const empty = document.createElement('div');
+  empty.className = 'code-body-meta';
+  empty.textContent = (msg && msg.notice) || 'No matches.';
+  box.appendChild(empty);
+}
+
+function runInlineCodeSearch() {
+  const submitBtn = $('codeSearchSubmit');
+  const inp = $('codeSearchInput');
+  if (!inp || (submitBtn && submitBtn.disabled) || codeSearchInFlight) return;
+  const q = String(inp.value || '').trim();
+  if (!q) {
+    if (typeof inp.focus === 'function') inp.focus();
+    return;
+  }
+  codeSearchInFlight = true;
+  if (codeSearchTimer) clearTimeout(codeSearchTimer);
+  codeSearchTimer = setTimeout(() => {
+    if (!codeSearchInFlight) return;
+    applyCodeSearchResults({ ok: false, question: q, notice: 'Code search timed out. Try again.', results: [] });
+  }, 130000);
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Searching…';
+  }
+  post({ type: 'codeSearch', question: q });
 }
 
 function startCodeSearch() {
   const searchBtn = $('codeSearch');
   if (searchBtn && searchBtn.disabled) return;
+  const inlineInp = $('codeSearchInput');
+  if (inlineInp) {
+    const block = $('codeBlock');
+    if (block && block.classList && block.classList.contains('is-collapsed')) {
+      setCodeOpen(true);
+    }
+    const q = String(inlineInp.value || '').trim();
+    if (q) {
+      runInlineCodeSearch();
+      return;
+    }
+    if (!hasOpenModalDialog() && typeof inlineInp.focus === 'function') inlineInp.focus();
+    return;
+  }
   if (!inputEl) return;
   const draft = String(inputEl.value || '').trim();
   if (!draft) {
@@ -2097,6 +2537,116 @@ function startCodeSearch() {
   }
   const text = /^\/search\b/i.test(draft) ? draft : `/search ${draft}`;
   sendDirectCommand(text);
+}
+
+let webPrefsPrevFocus = null;
+
+function openWebPreferencesDialog() {
+  const dlg = $('webPrefsDialog');
+  if (!dlg) {
+    post({ type: 'openSettingsPanel' });
+    return;
+  }
+  webPrefsPrevFocus = document.activeElement || $('settings') || inputEl;
+  const emb = Object.assign({ source: 'auto', kiloDb: '', autoHint: 'first-turn', searchLimit: 8, searchMinScore: 0.35 }, state.embeddings || {});
+
+  const prefModel = $('prefModel');
+  if (prefModel) {
+    const models = Array.isArray(state.models) ? state.models.slice() : [];
+    const configured = state.configuredModel !== undefined ? state.configuredModel : (state.model || '');
+    if (configured && !models.includes(configured)) models.unshift(configured);
+    const defaultHint = state.model && !configured ? ` (${state.model})` : '';
+    prefModel.innerHTML = `<option value="">CLI default${esc(defaultHint)}</option>`
+      + models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join('');
+    prefModel.value = configured || '';
+  }
+  const prefMode = $('prefMode');
+  if (prefMode) {
+    prefMode.value = state.mode || 'plan';
+    prefMode.disabled = Boolean(state.modeLocked);
+    if (typeof prefMode.querySelectorAll === 'function') {
+      prefMode.querySelectorAll('option').forEach((opt) => {
+        opt.disabled = Boolean(state.workspaceTrusted === false && ELEVATED_MODES.has(opt.value));
+      });
+    }
+  }
+  const modeNote = $('webPrefsModeNote');
+  if (modeNote) {
+    if (state.modeLocked) {
+      modeNote.textContent = `Permission mode is locked to "${state.mode}" by --mode.`;
+      modeNote.classList.remove('hidden');
+    } else if (state.workspaceTrusted === false) {
+      modeNote.textContent = 'Running without --trust-workspace: elevated modes, repo skills, MCP toggles, and code search are disabled.';
+      modeNote.classList.remove('hidden');
+    } else {
+      modeNote.textContent = '';
+      modeNote.classList.add('hidden');
+    }
+  }
+  if ($('prefEffort')) $('prefEffort').value = state.reasoningEffort || '';
+  if ($('prefTimestamps')) $('prefTimestamps').value = state.timestamps || 'off';
+  if ($('prefShowThinking')) $('prefShowThinking').checked = state.showThinking !== false;
+  if ($('prefStreamPartial')) $('prefStreamPartial').checked = state.streamPartial !== false;
+  if ($('prefCompactModel')) $('prefCompactModel').value = state.compactModel || '';
+  if ($('prefMaxHistory')) $('prefMaxHistory').value = String(state.maxHistory || 200);
+  if ($('prefEmbSource')) $('prefEmbSource').value = emb.source || 'auto';
+  populateKiloDbSelect($('prefEmbKiloDb'), lastCodeStatus && lastCodeStatus.databases, emb.kiloDb || '');
+  if ($('prefEmbAutoHint')) $('prefEmbAutoHint').value = emb.autoHint || 'first-turn';
+  if ($('prefEmbLimit')) $('prefEmbLimit').value = String(emb.searchLimit || 8);
+  if ($('prefEmbMinScore')) $('prefEmbMinScore').value = String(emb.searchMinScore != null ? emb.searchMinScore : 0.35);
+
+  if (typeof dlg.showModal === 'function' && !dlg.open) {
+    try { dlg.showModal(); } catch (_) { dlg.open = true; }
+  } else {
+    dlg.open = true;
+  }
+  if (!lastCodeStatus && state.workspaceTrusted !== false && state.trusted !== false) {
+    post({ type: 'codeStatus', fresh: false });
+  }
+}
+
+function closeWebPreferencesDialog() {
+  const dlg = $('webPrefsDialog');
+  if (dlg) {
+    if (typeof dlg.close === 'function' && dlg.open) {
+      try { dlg.close(); } catch (_) { dlg.open = false; }
+    } else {
+      dlg.open = false;
+    }
+  }
+  const prev = webPrefsPrevFocus;
+  webPrefsPrevFocus = null;
+  if (prev && typeof prev.focus === 'function') prev.focus();
+}
+
+if ($('webPrefsDialog')) {
+  $('webPrefsDialog').addEventListener('close', () => {
+    const prev = webPrefsPrevFocus;
+    webPrefsPrevFocus = null;
+    if (prev && typeof prev.focus === 'function') prev.focus();
+  });
+}
+if ($('webPrefsClose')) $('webPrefsClose').addEventListener('click', closeWebPreferencesDialog);
+if ($('webPrefsCancel')) $('webPrefsCancel').addEventListener('click', closeWebPreferencesDialog);
+if ($('webPrefsSave')) {
+  $('webPrefsSave').addEventListener('click', () => {
+    const values = {};
+    if ($('prefModel')) values.model = $('prefModel').value;
+    if ($('prefMode') && !$('prefMode').disabled) values.mode = $('prefMode').value;
+    if ($('prefEffort')) values.reasoningEffort = $('prefEffort').value;
+    if ($('prefTimestamps')) values.timestamps = $('prefTimestamps').value;
+    if ($('prefShowThinking')) values.showThinking = Boolean($('prefShowThinking').checked);
+    if ($('prefStreamPartial')) values.streamPartial = Boolean($('prefStreamPartial').checked);
+    if ($('prefCompactModel')) values.compactModel = $('prefCompactModel').value.trim();
+    if ($('prefMaxHistory')) values.maxHistory = Number($('prefMaxHistory').value);
+    if ($('prefEmbSource')) values['embeddings.source'] = $('prefEmbSource').value;
+    if ($('prefEmbKiloDb')) values['embeddings.kiloDb'] = $('prefEmbKiloDb').value;
+    if ($('prefEmbAutoHint')) values['embeddings.autoHint'] = $('prefEmbAutoHint').value;
+    if ($('prefEmbLimit')) values['embeddings.searchLimit'] = Number($('prefEmbLimit').value);
+    if ($('prefEmbMinScore')) values['embeddings.searchMinScore'] = Number($('prefEmbMinScore').value);
+    post({ type: 'updateWebPreferences', values });
+    closeWebPreferencesDialog();
+  });
 }
 
 if (typeof document.querySelectorAll === 'function') {
@@ -2138,10 +2688,119 @@ if ($('codeToggle')) {
     setCodeOpen(open);
   });
 }
+if ($('codeCheck')) {
+  $('codeCheck').addEventListener('click', () => {
+    post({ type: 'codeStatus', fresh: true });
+  });
+}
 if ($('codeRefresh')) {
   $('codeRefresh').addEventListener('click', () => {
-    if ($('codeRefresh').disabled) return;
-    post({ type: 'codeRefresh' });
+    const btn = $('codeRefresh');
+    if (btn.disabled) return;
+    if (lastCodeStatus && lastCodeStatus.indexing) {
+      disarmCodeBuild();
+      post({ type: 'codeCancel' });
+      return;
+    }
+    if (!codeBuildArmed) {
+      codeBuildArmed = true;
+      const isReindex = Boolean(lastCodeStatus && (lastCodeStatus.hasLocalIndex || (lastCodeStatus.source === 'local' && lastCodeStatus.ready)));
+      btn.textContent = isReindex ? 'Confirm re-index' : 'Confirm build';
+      codeBuildArmTimer = setTimeout(() => {
+        disarmCodeBuild();
+        if (lastCodeStatus) applyCodeStatus(lastCodeStatus);
+      }, 6000);
+      return;
+    }
+    disarmCodeBuild();
+    post({ type: 'codeRefresh', forceLocal: true });
+  });
+}
+if ($('codeClearLocal')) {
+  $('codeClearLocal').addEventListener('click', () => {
+    const btn = $('codeClearLocal');
+    if (btn.disabled) return;
+    if (!codeClearArmed) {
+      codeClearArmed = true;
+      btn.textContent = 'Confirm clear';
+      codeClearArmTimer = setTimeout(() => {
+        disarmCodeClear();
+        if (lastCodeStatus) applyCodeStatus(lastCodeStatus);
+      }, 6000);
+      return;
+    }
+    disarmCodeClear();
+    post({ type: 'codeClearLocal' });
+  });
+}
+if ($('codeStartProxy')) {
+  $('codeStartProxy').addEventListener('click', () => {
+    if ($('codeStartProxy').disabled) return;
+    post({ type: 'codeStartProxy' });
+  });
+}
+if ($('codeStopProxy')) {
+  $('codeStopProxy').addEventListener('click', () => {
+    if ($('codeStopProxy').disabled) return;
+    post({ type: 'codeStopProxy' });
+  });
+}
+if ($('codeCopyProxy')) {
+  $('codeCopyProxy').addEventListener('click', () => {
+    const cmd = (lastCodeStatus && lastCodeStatus.proxyStartCmd) || PROXY_START_CMD;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      navigator.clipboard.writeText(cmd).then(() => {
+        const btn = $('codeCopyProxy');
+        if (btn) {
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = 'Copy Cmd'; }, 1200);
+        }
+      }).catch(() => addNotice(`Proxy command: ${cmd}`));
+    } else {
+      addNotice(`Proxy command: ${cmd}`);
+    }
+  });
+}
+if ($('codeSourceSelect')) {
+  $('codeSourceSelect').addEventListener('change', () => {
+    post({ type: 'setEmbeddingsSettings', values: { 'embeddings.source': $('codeSourceSelect').value } });
+  });
+}
+if ($('codeKiloDbSelect')) {
+  $('codeKiloDbSelect').addEventListener('change', () => {
+    post({ type: 'setEmbeddingsSettings', values: { 'embeddings.kiloDb': $('codeKiloDbSelect').value } });
+  });
+}
+if ($('codeAutoHintSelect')) {
+  $('codeAutoHintSelect').addEventListener('change', () => {
+    post({ type: 'setEmbeddingsSettings', values: { 'embeddings.autoHint': $('codeAutoHintSelect').value } });
+  });
+}
+if ($('codeLimitInput')) {
+  $('codeLimitInput').addEventListener('change', () => {
+    const n = Number($('codeLimitInput').value);
+    if (!Number.isFinite(n)) return;
+    const clamped = Math.max(1, Math.min(50, Math.floor(n)));
+    $('codeLimitInput').value = String(clamped);
+    post({ type: 'setEmbeddingsSettings', values: { 'embeddings.searchLimit': clamped } });
+  });
+}
+if ($('codeMinScoreInput')) {
+  $('codeMinScoreInput').addEventListener('change', () => {
+    const n = Number($('codeMinScoreInput').value);
+    if (!Number.isFinite(n)) return;
+    const clamped = Math.max(0, Math.min(1, Math.round(n * 1000) / 1000));
+    $('codeMinScoreInput').value = String(clamped);
+    post({ type: 'setEmbeddingsSettings', values: { 'embeddings.searchMinScore': clamped } });
+  });
+}
+if ($('codeSearchSubmit')) $('codeSearchSubmit').addEventListener('click', runInlineCodeSearch);
+if ($('codeSearchInput')) {
+  $('codeSearchInput').addEventListener('keydown', (e) => {
+    if (e && e.key === 'Enter') {
+      if (typeof e.preventDefault === 'function') e.preventDefault();
+      runInlineCodeSearch();
+    }
   });
 }
 if ($('codeSearch')) $('codeSearch').addEventListener('click', startCodeSearch);
@@ -2176,7 +2835,15 @@ if ($('history')) {
     post({ type: 'listHistory' });
   });
 }
-if ($('settings')) $('settings').addEventListener('click', () => post({ type: 'openSettingsPanel' }));
+if ($('settings')) {
+  $('settings').addEventListener('click', () => {
+    if (state.capabilities && state.capabilities.settingsPanel === false && $('webPrefsDialog')) {
+      openWebPreferencesDialog();
+    } else {
+      post({ type: 'openSettingsPanel' });
+    }
+  });
+}
 if ($('signIn')) $('signIn').addEventListener('click', () => post({ type: 'signIn' }));
 if (manageTrustBtn) manageTrustBtn.addEventListener('click', () => post({ type: 'manageTrust' }));
 modelSel.addEventListener('change', () => post({ type: 'setModel', model: modelSel.value }));
@@ -2194,7 +2861,8 @@ inputEl.addEventListener('keydown', (e) => {
   if (menuOpen && slashFiltering && slashMatches.length && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Tab')) {
     e.preventDefault();
     if (e.key === 'Tab') {
-      inputEl.value = slashMatches[Math.max(0, slashIndex)].cmd + ' ';
+      const picked = slashMatches[Math.max(0, slashIndex)];
+      inputEl.value = picked.cmd + (commandAcceptsArgs(picked) ? ' ' : '');
       if (cmdPinned) updateSlashMenu();
       else hideSlashMenu({ force: true });
       autosize();
@@ -2293,7 +2961,41 @@ function applyState(next) {
   const desired = explicitModel || '';
   if (modelSel.value !== desired) modelSel.value = desired;
   if (state.mode) modeSel.value = state.mode;
+  if (modeSel) {
+    modeSel.disabled = Boolean(state.modeLocked);
+    modeSel.title = state.modeLocked
+      ? `Permission mode locked to "${state.mode}" by --mode`
+      : (state.workspaceTrusted === false
+        ? 'Permission mode (elevated modes require --trust-workspace)'
+        : 'Permission mode');
+    if (typeof modeSel.querySelectorAll === 'function') {
+      modeSel.querySelectorAll('option').forEach((opt) => {
+        opt.disabled = Boolean(state.workspaceTrusted === false && ELEVATED_MODES.has(opt.value));
+      });
+    }
+  }
 
+  if (incoming._disconnected && codeSearchInFlight) {
+    clearCodeSearchInFlight();
+  }
+  if (incoming.embeddings && typeof incoming.embeddings === 'object') {
+    const emb = incoming.embeddings;
+    const srcSel = $('codeSourceSelect');
+    if (srcSel && emb.source && srcSel.value !== emb.source) srcSel.value = emb.source;
+    const hintSel = $('codeAutoHintSelect');
+    if (hintSel && emb.autoHint && hintSel.value !== emb.autoHint) hintSel.value = emb.autoHint;
+    const limitInp = $('codeLimitInput');
+    if (limitInp && emb.searchLimit !== undefined && document.activeElement !== limitInp) {
+      limitInp.value = String(emb.searchLimit);
+    }
+    const scoreInp = $('codeMinScoreInput');
+    if (scoreInp && emb.searchMinScore !== undefined && document.activeElement !== scoreInp) {
+      scoreInp.value = String(emb.searchMinScore);
+    }
+    if (emb.kiloDb !== undefined) {
+      populateKiloDbSelect($('codeKiloDbSelect'), lastCodeStatus && lastCodeStatus.databases, emb.kiloDb);
+    }
+  }
   if (sessionLabel) {
     const labelText = (state.sessionId ? `session ${String(state.sessionId).slice(0, 8)}` : 'new session') + (state.hasCompactSeed ? ' · compacted' : '');
     sessionLabel.textContent = labelText;
@@ -2471,6 +3173,13 @@ function handleIncomingMessage(msg) {
       break;
     case 'codeStatus':
       applyCodeStatus(msg);
+      break;
+    case 'codeSearchResults':
+      applyCodeSearchResults(msg);
+      break;
+    case 'openWebPreferences':
+      clearSendPending();
+      openWebPreferencesDialog();
       break;
     case 'prefill':
       inputEl.value = String(msg.text || '') + (inputEl.value || '');

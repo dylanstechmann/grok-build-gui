@@ -379,7 +379,7 @@ test('pwa/state: per-cwd ~/.grok/web-state/<hash>.json isolation and read-only l
   });
   fs.writeFileSync(legacyFile, legacyContent);
 
-  const appA = createWebServer({ homeDir: tmpHome, cwd: cwdA, token: 'iso-token-aaaa-1234', spawn: () => makeFakeProc() });
+  const appA = createWebServer({ homeDir: tmpHome, cwd: cwdA, token: 'iso-token-aaaa-1234', trustWorkspace: true, spawn: () => makeFakeProc() });
   const appB = createWebServer({ homeDir: tmpHome, cwd: cwdB, token: 'iso-token-bbbb-1234', spawn: () => makeFakeProc() });
   try {
     assert.notEqual(appA.getStateFile(), appB.getStateFile(), 'distinct cwds must use isolated state files');
@@ -1759,6 +1759,273 @@ test('pwa/v0.8.3: unpaired cold boot without grok_csrf fires zero /api/auth/sess
     assert.equal(fetchLog.some((f) => f.status === 403), false);
   } finally {
     await app.shutdown();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+    fs.rmSync(tmpCwd, { recursive: true, force: true });
+  }
+});
+
+test('pwa/v0.8.4: cookie+CSRF POST /api/message for /search, codeStatus/codeRefresh/codeSearch/setEmbeddings/webPrefs/saveMcpSelection, --mode lock & !trustWorkspace 403, single-use SSE ticket, stale codeStatus re-probe, and multiline slash preservation', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v84-home-'));
+  const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'grok-v84-cwd-'));
+
+  // 1. Fail closed on elevated --mode without --trust-workspace
+  assert.throws(
+    () => parseCliArgs(['--mode=bypassPermissions']),
+    /Refusing elevated --mode/
+  );
+  assert.throws(
+    () => createWebServer({ homeDir: tmpHome, cwd: tmpCwd, token: 'v84-mode-fail-0001', mode: 'auto', trustWorkspace: false }),
+    /Refusing elevated mode/
+  );
+
+  // 2. Untrusted server defaults to `plan` and refuses elevated modes with HTTP 403 (code: workspace_untrusted)
+  const untrustedApp = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'v84-untrusted-tok-1234',
+    trustWorkspace: false,
+    spawn: () => makeFakeProc(),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const untrustedPort = await untrustedApp.start(0, 0);
+  try {
+    assert.equal(untrustedApp.snapshot().mode, 'plan', 'untrusted web server must default to read-only plan mode');
+    const authRes = await httpReq(untrustedPort, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${untrustedPort}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: untrustedApp.token }),
+    });
+    const ck = extractCookies(authRes.headers['set-cookie']);
+    const csrf = JSON.parse(authRes.body).csrfToken;
+    for (const mode of ['bypassPermissions', 'acceptEdits', 'auto']) {
+      const r = await httpReq(untrustedPort, {
+        method: 'POST',
+        path: '/api/message',
+        headers: { Host: `127.0.0.1:${untrustedPort}`, Cookie: ck.header, 'X-Grok-CSRF': csrf, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'setMode', mode }),
+      });
+      assert.equal(r.status, 403, `untrusted server must reject setMode(${mode}) with 403`);
+      assert.equal(JSON.parse(r.body).code, 'workspace_untrusted');
+      assert.equal(untrustedApp.snapshot().mode, 'plan');
+    }
+    const yoloRes = await httpReq(untrustedPort, {
+      method: 'POST',
+      path: '/api/message',
+      headers: { Host: `127.0.0.1:${untrustedPort}`, Cookie: ck.header, 'X-Grok-CSRF': csrf, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'send', text: '/always-approve' }),
+    });
+    assert.equal(yoloRes.status, 403);
+    assert.equal(untrustedApp.snapshot().mode, 'plan');
+  } finally {
+    await untrustedApp.shutdown();
+  }
+
+  // 3. Trusted server with explicit --mode=acceptEdits locks mode server-side + exercises cookie+CSRF endpoints, SSE ticket, stale codeStatus re-probe, and multiline /plan!
+  let proxyUp = false;
+  let describeFreshCount = 0;
+  let refreshCount = 0;
+  let searchCalls = [];
+  const mcpState = { blender: true, github: false };
+  const spawnedTurns = [];
+  const semanticFake = {
+    async describeTarget(_abs, _root, deps) {
+      if (deps && deps.freshProxy) describeFreshCount += 1;
+      return {
+        ok: true,
+        proxyUp,
+        proxyHealth: proxyUp ? { up: true, ok: true, model: 'qwen/qwen3-embedding-8b', dim: 1024, cached: 500 } : { up: false, ok: false },
+        ready: proxyUp,
+        name: 'workspace',
+        root: tmpCwd,
+        source: proxyUp ? 'local' : '',
+        blocks: proxyUp ? 15 : 0,
+        summary: proxyUp ? '15 blocks' : 'Embedding proxy is down. Search is unavailable.',
+        detail: '',
+        hint: proxyUp ? '[Code search] ready\n\n' : '',
+      };
+    },
+    async listKiloDatabases() {
+      return { ok: true, databases: [{ dbName: 'demo-db', dim: 1024, blocks: 99, compatible: true, ready: true }] };
+    },
+    async queryIndex(_abs, _root, q, deps) {
+      searchCalls.push({ q, deps });
+      return {
+        ok: true,
+        notice: '0.880  src/app.js:10-20\n       function boot() {}',
+        results: [{ score: 0.88, file: 'src/app.js', startLine: 10, endLine: 20, preview: 'function boot() {}' }],
+        source: 'local',
+      };
+    },
+    async beginIndex(_abs, _root, deps) {
+      refreshCount += 1;
+      return { ok: true, name: 'workspace', notice: `Indexing (forceLocal=${Boolean(deps && deps.forceLocal)})`, promise: Promise.resolve({ ok: true, notice: 'Done.' }) };
+    },
+    isIndexing: () => false,
+    dispose: () => Promise.resolve(),
+  };
+
+  const lockedApp = createWebServer({
+    homeDir: tmpHome,
+    cwd: tmpCwd,
+    token: 'v84-trusted-locked-tok',
+    trustWorkspace: true,
+    mode: 'acceptEdits',
+    hasExplicitMode: true,
+    semantic: semanticFake,
+    logger: { info() {}, warn() {}, error() {} },
+    spawn: (_bin, args) => {
+      const p = makeFakeProc();
+      if (args[0] === 'mcp') {
+        setImmediate(() => {
+          if (args[1] === 'list') {
+            p.stdout.emit('data', `  blender: /bin/blender${mcpState.blender ? '' : ' (disabled)'}\n  github: /bin/gh${mcpState.github ? '' : ' (disabled)'}\n`);
+          } else if (args[1] === 'enable' || args[1] === 'disable') {
+            mcpState[args[2]] = args[1] === 'enable';
+          }
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        });
+      } else if (args.includes('-p')) {
+        spawnedTurns.push({ args, proc: p });
+        setImmediate(() => {
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        });
+      }
+      return p;
+    },
+  });
+  const port = await lockedApp.start(0, 0);
+  try {
+    const authRes = await httpReq(port, {
+      method: 'POST',
+      path: '/api/auth',
+      headers: { Host: `127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: lockedApp.token }),
+    });
+    const ck = extractCookies(authRes.headers['set-cookie']);
+    const csrf = JSON.parse(authRes.body).csrfToken;
+    const postMsg = (payload) => httpReq(port, {
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: `http://127.0.0.1:${port}`,
+        Cookie: ck.header,
+        'X-Grok-CSRF': csrf,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+
+    // 3a. Single-use POST /api/events/ticket works ONCE and fails on reuse!
+    const tRes = await httpReq(port, {
+      method: 'POST',
+      path: '/api/events/ticket',
+      headers: { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}`, 'X-Grok-Token': lockedApp.token },
+    });
+    assert.equal(tRes.status, 200);
+    const { ticket } = JSON.parse(tRes.body);
+    assert.ok(ticket && ticket.length >= 32);
+
+    // Flip proxyUp to true AFTER initial down startup probe -> SSE connect must re-probe fresh because lastCodeStatus.proxyUp was false!
+    await waitFor(() => lockedApp.snapshot().mode === 'acceptEdits');
+    proxyUp = true;
+    const beforeFresh = describeFreshCount;
+    const sse = await connectSseRaw(port, `/api/events?ticket=${encodeURIComponent(ticket)}`);
+    try {
+      await waitFor(() => sse.frames.some((f) => f.data && f.data.type === 'codeStatus' && f.data.proxyUp === true));
+      assert.ok(describeFreshCount > beforeFresh, 'SSE connect must re-probe fresh when lastCodeStatus.proxyUp was false');
+
+      // Reusing the same single-use ticket must be rejected (403)!
+      const reuseRes = await httpReq(port, {
+        path: `/api/events?ticket=${encodeURIComponent(ticket)}`,
+        headers: { Host: `127.0.0.1:${port}` },
+      });
+      assert.equal(reuseRes.status, 403, 'single-use SSE ticket must be rejected on second use');
+
+      // 3b. --mode lock rejects setMode, /always-approve, and /auto-review with 403 (code: mode_locked)
+      for (const payload of [
+        { type: 'setMode', mode: 'bypassPermissions' },
+        { type: 'send', text: '/always-approve' },
+        { type: 'send', text: '/auto-review' },
+      ]) {
+        const r = await postMsg(payload);
+        assert.equal(r.status, 403, `locked --mode must reject ${JSON.stringify(payload)} with 403`);
+        assert.equal(JSON.parse(r.body).code, 'mode_locked');
+        assert.equal(lockedApp.snapshot().mode, 'acceptEdits');
+      }
+
+      // 3c. Cookie+CSRF POST /api/message for /search, codeStatus, codeRefresh, codeSearch, setEmbeddingsSettings, updateWebPreferences, /settings, saveMcpSelection
+      const settingsRes = await postMsg({ type: 'send', text: '/settings' });
+      assert.equal(settingsRes.status, 200);
+      assert.equal(JSON.parse(settingsRes.body).clientAction.type, 'openWebPreferences');
+
+      const embRes = await postMsg({ type: 'setEmbeddingsSettings', values: { 'embeddings.searchLimit': 15, 'embeddings.autoHint': 'always' } });
+      assert.equal(embRes.status, 200);
+      assert.equal(lockedApp.snapshot().embeddings.searchLimit, 15);
+      assert.equal(lockedApp.snapshot().embeddings.autoHint, 'always');
+
+      const prefsRes = await postMsg({ type: 'updateWebPreferences', values: { timestamps: 'on', showThinking: false } });
+      assert.equal(prefsRes.status, 200);
+      assert.equal(lockedApp.snapshot().timestamps, 'on');
+      assert.equal(lockedApp.snapshot().showThinking, false);
+
+      const searchSlashRes = await postMsg({ type: 'send', text: '/search find boot' });
+      assert.equal(searchSlashRes.status, 200);
+      await waitFor(() => searchCalls.some((c) => c.q === 'find boot'));
+      assert.equal(searchCalls[0].deps.limit, 15);
+
+      const inlineSearchRes = await postMsg({ type: 'codeSearch', question: 'inline query' });
+      assert.equal(inlineSearchRes.status, 200);
+      await waitFor(() => sse.frames.some((f) => f.data && f.data.type === 'codeSearchResults' && f.data.question === 'inline query'));
+
+      const statusRes = await postMsg({ type: 'codeStatus', fresh: true });
+      assert.equal(statusRes.status, 200);
+
+      const refreshRes = await postMsg({ type: 'codeRefresh', forceLocal: true });
+      assert.equal(refreshRes.status, 200);
+      await waitFor(() => refreshCount >= 1);
+
+      const mcpRes = await postMsg({ type: 'saveMcpSelection', local: { blender: true, github: true } });
+      assert.equal(mcpRes.status, 200);
+      await waitFor(() => mcpState.github === true);
+
+      // 3d. Multiline `/plan` preserves newlines, indentation, and code fences!
+      const multilineCmd = '/plan Fix bug:\n```js\n  const x = 1;\n  return x;\n```';
+      const mlRes = await postMsg({ type: 'send', text: multilineCmd });
+      assert.equal(mlRes.status, 200);
+      await waitFor(() => spawnedTurns.length === 1);
+      assert.ok(spawnedTurns[0].proc.stdin.written.includes('```js\n  const x = 1;\n  return x;\n```'), 'multiline slash command must preserve newlines, indentation, and code fences');
+
+      // 3e. updateWebPreferences ignores invalid compactModel/kiloDb and surfaces a notice
+      const badPrefRes = await postMsg({ type: 'updateWebPreferences', values: { compactModel: '--bad-flag', 'embeddings.kiloDb': '../escape' } });
+      assert.equal(badPrefRes.status, 200);
+      assert.equal(lockedApp.snapshot().compactModel, '');
+      assert.equal(lockedApp.snapshot().embeddings.kiloDb, '');
+      await waitFor(() => sse.frames.some((f) => f.data && f.data.type === 'event' && /Ignored invalid/i.test(f.data.event.text || '')));
+
+      // 3f. POST /api/events/ticket enforces auth rate limit (HTTP 429 + Retry-After after 10 failures)
+      let got429 = false;
+      for (let i = 0; i < 12; i += 1) {
+        const badTick = await httpReq(port, {
+          method: 'POST',
+          path: '/api/events/ticket',
+          headers: { Host: `127.0.0.1:${port}`, Origin: `http://127.0.0.1:${port}`, 'X-Grok-Token': 'wrong-token-12345678' },
+        });
+        if (badTick.status === 429) {
+          got429 = true;
+          assert.ok(badTick.headers['retry-after'], '429 from /api/events/ticket must include Retry-After');
+          break;
+        }
+      }
+      assert.equal(got429, true, 'POST /api/events/ticket must enforce auth rate limiting (429)');
+    } finally {
+      sse.close();
+    }
+  } finally {
+    await lockedApp.shutdown();
     fs.rmSync(tmpHome, { recursive: true, force: true });
     fs.rmSync(tmpCwd, { recursive: true, force: true });
   }

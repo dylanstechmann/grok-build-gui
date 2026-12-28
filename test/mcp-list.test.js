@@ -425,4 +425,91 @@ test('chat.js MCP panel: starts collapsed, syncs #mcpBtn, renders role=listitem 
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
   assert.equal(list.getAttribute('hidden') == null, true);
   assert.equal(dom.posted.some((m) => m.type === 'listMcp'), true);
+
+  // mcpSaveResult(ok: false) re-enables Save button cleanly and preserves unsaved dirty state
+  switches[0].checked = false;
+  switches[0].dispatch('change');
+  assert.equal(saveBtn.disabled, false);
+  assert.equal(saveBtn.textContent, 'Save *');
+  saveBtn.dispatch('click');
+  assert.equal(saveBtn.disabled, true);
+  assert.equal(saveBtn.textContent, 'Saving…');
+  dom.win.dispatchMessage({ type: 'mcpSaveResult', ok: false });
+  assert.equal(saveBtn.disabled, false, 'mcpSaveResult(ok:false) must re-enable #mcpSave');
+  assert.equal(saveBtn.textContent, 'Save *', 'mcpSaveResult(ok:false) must preserve dirty label');
+});
+
+test('mcp v0.8.4: silent boot listMcp suppresses unsolicited notices, cold-start list failure returns ok:false without mutating CLI, and concurrent mcpSaveQueue serializes cleanly', async () => {
+  let failList = true;
+  const mcpState = { blender: true, github: false };
+  const activeOps = [];
+  let inFlightToggle = 0;
+  let maxConcurrentToggles = 0;
+  const h = loadExtensionHarness({
+    isTrusted: true,
+    customSpawn: (_bin, args, _opts, mk) => {
+      if (args[0] !== 'mcp') return null;
+      const p = mk();
+      if (args[1] === 'list') {
+        setImmediate(() => {
+          if (failList) {
+            p.stderr.emit('data', 'config read failed\n');
+            p.exitCode = 1;
+            p.emit('close', 1, null);
+          } else {
+            p.stdout.emit('data', [
+              `  blender: /usr/bin/blender${mcpState.blender ? '' : ' (disabled)'}`,
+              `  github: /usr/bin/gh-mcp${mcpState.github ? '' : ' (disabled)'}`,
+            ].join('\n') + '\n');
+            p.exitCode = 0;
+            p.emit('close', 0, null);
+          }
+        });
+        return p;
+      }
+      if (args[1] === 'enable' || args[1] === 'disable') {
+        inFlightToggle += 1;
+        maxConcurrentToggles = Math.max(maxConcurrentToggles, inFlightToggle);
+        activeOps.push(args.slice());
+        setTimeout(() => {
+          inFlightToggle -= 1;
+          mcpState[args[2]] = args[1] === 'enable';
+          p.exitCode = 0;
+          p.emit('close', 0, null);
+        }, 15);
+        return p;
+      }
+      return p;
+    },
+  });
+
+  try {
+    const view = h.mountChatView();
+    await view.send({ type: 'ready' });
+    view.msgs.length = 0;
+
+    // 1. Boot/refresh listMcp failure MUST NOT emit unsolicited chat notice
+    await view.send({ type: 'listMcp' });
+    assert.ok(view.msgs.some((m) => m.type === 'mcpServers' && /Could not list MCP servers/.test(m.error)));
+    assert.equal(view.msgs.some((m) => m.type === 'event' && m.event.kind === 'addNotice'), false, 'boot/refresh listMcp must NOT emit unsolicited chat notice');
+
+    // 2. Cold-start saveMcpSelection when `grok mcp list` fails MUST return mcpSaveResult(ok:false) without calling enable/disable!
+    view.msgs.length = 0;
+    await view.send({ type: 'saveMcpSelection', local: { blender: false, github: true } });
+    assert.equal(activeOps.length, 0, 'failed cold-start mcp list must NOT run enable/disable');
+    assert.ok(view.msgs.some((m) => m.type === 'mcpSaveResult' && m.ok === false));
+
+    // 3. Concurrent saveMcpSelection calls serialize through mcpSaveQueue (never interleaving toggles!)
+    failList = false;
+    await view.send({ type: 'listMcp' });
+    view.msgs.length = 0;
+    const p1 = view.send({ type: 'saveMcpSelection', local: { blender: true, github: true } });
+    const p2 = view.send({ type: 'saveMcpSelection', local: { blender: false, github: true } });
+    await Promise.all([p1, p2]);
+    assert.equal(maxConcurrentToggles, 1, 'concurrent saveMcpSelection calls must serialize via mcpSaveQueue');
+    assert.equal(mcpState.github, true);
+    assert.equal(mcpState.blender, false);
+  } finally {
+    h.cleanup();
+  }
 });

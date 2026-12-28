@@ -98,7 +98,12 @@ function createMockSpawn(cliState) {
     if (args[0] === 'mcp') {
       setImmediate(() => {
         if (args[1] === 'list') {
-          proc.stdout.emit('data', '  blender: /usr/bin/mcp-for-blender\n  github: /usr/bin/gh-mcp (disabled)\n');
+          const ghOff = cliState.githubEnabled ? '' : ' (disabled)';
+          proc.stdout.emit('data', `  blender: /usr/bin/mcp-for-blender\n  github: /usr/bin/gh-mcp${ghOff}\n`);
+        } else if (args[1] === 'enable' && args[2] === 'github') {
+          cliState.githubEnabled = true;
+        } else if (args[1] === 'disable' && args[2] === 'github') {
+          cliState.githubEnabled = false;
         }
         proc.exitCode = 0;
         proc.emit('close', 0, null);
@@ -244,7 +249,7 @@ async function runProfileAudit(browser, profile) {
     bind: '127.0.0.1',
     token,
     trustWorkspace: true,
-    semantic: makeStubSemantic({
+    semantic: Object.assign(makeStubSemantic({
       root: tmpCwd,
       proxyUp: true,
       ready: true,
@@ -252,6 +257,20 @@ async function runProfileAudit(browser, profile) {
       blocks: 42,
       indexedAt: '2026-12-27T00:00:00Z',
       summary: '42 blocks · updated 2026-12-27T00:00:00Z',
+      proxyHealth: { up: true, ok: true, model: 'qwen/qwen3-embedding-8b', dim: 1024, cached: 1234 },
+      hasLocalIndex: true,
+    }), {
+      async listKiloDatabases() {
+        return { ok: true, databases: [{ dbName: 'demo-kilo-db', dim: 1024, blocks: 256, compatible: true, ready: true }] };
+      },
+      async queryIndex(_a, _b, q) {
+        return {
+          ok: true,
+          notice: `0.901  src/main.js:12-24\n       // match for ${q}`,
+          results: [{ score: 0.901, file: 'src/main.js', startLine: 12, endLine: 24, preview: `// match for ${q}` }],
+          source: 'local',
+        };
+      },
     }),
     spawn: createMockSpawn(cliState),
     logger: { info() {}, warn() {}, error() {} },
@@ -396,23 +415,60 @@ async function runProfileAudit(browser, profile) {
       await page.waitForTimeout(40);
       const shortH = await page.locator('#slash-menu').evaluate((el) => Math.round(el.getBoundingClientRect().height));
       assert.ok(shortH < tallH, `${name}: #cmdShorter must shrink #slash-menu (${shortH} >= ${tallH})`);
+
+      // Verify #cmdResizeHandle keyboard resize (ArrowUp grows #slash-menu)
+      await page.focus('#cmdResizeHandle');
+      await page.keyboard.press('ArrowUp');
+      await page.waitForTimeout(30);
+      const resizedH = await page.locator('#slash-menu').evaluate((el) => Math.round(el.getBoundingClientRect().height));
+      assert.ok(resizedH > shortH, `${name}: ArrowUp on #cmdResizeHandle must grow #slash-menu (${resizedH} <= ${shortH})`);
+
       await page.click('#cmdToggle');
       await page.waitForFunction(() => document.getElementById('slash-menu').getBoundingClientRect().height === 0);
 
-      // MCP drawer opens via #mcpToggle and collapses cleanly to height 0 via #mcpBtn
+      // MCP drawer opens via #mcpToggle, toggles a server + saves via #mcpSave, and collapses cleanly via #mcpBtn
       await page.click('#mcpToggle');
       await page.waitForFunction(() => document.getElementById('mcpList').getBoundingClientRect().height > 0);
       if (isMobile) {
         await auditTouchTargets(page, `${name} (mcp-open)`, '#mcpList button, #mcpList input');
       }
+      const ghSwitch = page.locator('#mcpList input[data-server="github"]');
+      await ghSwitch.click();
+      await page.waitForFunction(() => {
+        const b = document.getElementById('mcpSave');
+        return b && !b.disabled && b.textContent.includes('*');
+      });
+      await page.click('#mcpSave');
+      await page.waitForFunction(() => {
+        const b = document.getElementById('mcpSave');
+        return b && b.disabled && b.textContent === 'Save';
+      });
       await page.click('#mcpBtn');
       await page.waitForFunction(() => document.getElementById('mcpList').getBoundingClientRect().height === 0);
 
-      // Code drawer opens via #codeToggle and closes cleanly to height 0
+      // Code drawer opens via #codeToggle, runs #codeCheck, tests inline #codeSearchInput + clickable results, tests #codeSearch button, and closes cleanly to height 0
       await page.click('#codeToggle');
       await page.waitForFunction(() => document.getElementById('codeBody').getBoundingClientRect().height > 0);
+      await page.click('#codeCheck');
+      await page.waitForSelector('#codeSourceSelect');
+      await page.fill('#codeSearchInput', 'verify audit');
+      await page.click('#codeSearchSubmit');
+      await page.waitForSelector('#codeSearchResults .code-result-path');
+      const resultText = await page.locator('#codeSearchResults .code-result-path').first().textContent();
+      assert.equal(resultText, 'src/main.js:12-24', `${name}: inline code search must render clickable file:line result`);
+      await page.click('#codeSearch');
       await page.click('#codeToggle');
       await page.waitForFunction(() => document.getElementById('codeBody').getBoundingClientRect().height === 0);
+
+      // Web Preferences modal opens via #settings (⚙), updates settings & embeddings, and closes cleanly
+      await page.click('#settings');
+      await page.waitForSelector('#webPrefsDialog[open]');
+      await page.selectOption('#prefEmbAutoHint', 'always');
+      await page.click('#webPrefsSave');
+      await page.waitForFunction(() => {
+        const d = document.getElementById('webPrefsDialog');
+        return !d || !d.open;
+      });
 
       // 2b. Slash menu via `/mo`: check coarse-pointer 44px height on mobile, tap/click item cleanly
       await page.fill('#input', '/mo');

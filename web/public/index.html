@@ -20,21 +20,12 @@
   <header class="topbar">
     <div class="brand"><span class="logo" aria-hidden="true">◆</span><h1 class="title">Grok Build</h1><span id="authDot" class="dot" role="img" title="auth" aria-label="Authentication status unknown"></span></div>
     <div class="controls">
-      <select id="modelSelect" title="Model" aria-label="Model"></select>
-      <select id="modeSelect" title="Permission mode" aria-label="Permission mode">
-        <option value="bypassPermissions">tools: auto</option>
-        <option value="acceptEdits">edits: auto</option>
-        <option value="auto">auto-review</option>
-        <option value="plan">plan (read-only)</option>
-        <option value="dontAsk">strict</option>
-        <option value="default">ask</option>
-      </select>
       <button id="mcpBtn" type="button" class="icon" aria-expanded="false" aria-controls="mcpList" title="Show or hide MCP servers" aria-label="Show or hide MCP servers">MCP</button>
       <button id="newChat" type="button" class="icon" title="New chat" aria-label="New chat">＋</button>
       <button id="history" type="button" class="icon" title="History" aria-label="Conversation history">🕒</button>
       <button id="alertsBtn" type="button" class="icon hidden" title="Enable Alerts" aria-label="Enable Alerts">🔔</button>
       <button id="signIn" type="button" class="icon" title="Sign in / re-auth" aria-label="Sign in instructions">🔑</button>
-      <button id="settings" type="button" class="icon" title="Settings" aria-label="Settings info">⚙</button>
+      <button id="settings" type="button" class="icon" title="Preferences" aria-label="Open preferences">⚙</button>
     </div>
   </header>
   <main id="transcript" class="transcript" role="log" aria-label="Conversation"></main>
@@ -58,6 +49,7 @@
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">Commands</span>
           <span id="cmdSummary" class="mcp-summary">Type / to filter, or click to browse.</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
         <button id="cmdShorter" type="button" class="cmd-chip cmd-size" hidden title="Make the command list shorter" aria-label="Make the command list shorter">Shorter</button>
         <button id="cmdTaller" type="button" class="cmd-chip cmd-size" hidden title="Make the command list taller" aria-label="Make the command list taller">Taller</button>
@@ -70,11 +62,64 @@
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">Code</span>
           <span id="codeSummary" class="mcp-summary">Checking the index…</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
-        <button id="codeRefresh" type="button" class="cmd-chip" title="Rebuild the workspace code index. This spends embedding money.">Refresh</button>
-        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index">Search</button>
+        <button id="codeCheck" type="button" class="cmd-chip" title="Re-check embedding proxy and index status">Check</button>
+        <button id="codeRefresh" type="button" class="cmd-chip" title="Build or re-index this folder locally. This spends embedding money." disabled>Build Index</button>
+        <button id="codeSearch" type="button" class="cmd-chip" title="Search the workspace code index" disabled>Search</button>
       </div>
-      <div id="codeBody" class="code-body muted" hidden>Refresh builds an index for this workspace. Opening this view does not index.</div>
+      <div id="codeBody" class="code-body" hidden>
+        <div id="codeStatusText" class="code-body-line">Build Index creates a local index for this folder. Opening this view does not index.</div>
+        <div id="codeMetaLine" class="code-body-line code-body-meta"></div>
+        <div id="codeDetailLine" class="code-body-line code-body-meta hidden"></div>
+        <div id="codeProgressLine" class="code-body-line code-progress hidden" aria-live="polite"></div>
+        <div class="code-section code-proxy-row">
+          <span id="codeProxyInfo" class="code-body-meta">Proxy: checking…</span>
+          <div class="code-btn-group">
+            <button id="codeStartProxy" type="button" class="cmd-chip code-mini-btn" title="Start the local embedding proxy">Start Proxy</button>
+            <button id="codeStopProxy" type="button" class="cmd-chip code-mini-btn" title="Stop the local embedding proxy" disabled>Stop Proxy</button>
+            <button id="codeCopyProxy" type="button" class="cmd-chip code-mini-btn" title="Copy local embedding proxy start command">Copy Cmd</button>
+          </div>
+        </div>
+        <div class="code-section code-grid">
+          <label class="code-field" for="codeSourceSelect">Source
+            <select id="codeSourceSelect" aria-label="Embeddings source">
+              <option value="auto">Auto</option>
+              <option value="kilo">Shared Kilo</option>
+              <option value="local">Local</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label class="code-field" for="codeKiloDbSelect">Kilo DB
+            <select id="codeKiloDbSelect" aria-label="Kilo LanceDB database">
+              <option value="">Auto (folder / workspace)</option>
+            </select>
+          </label>
+          <label class="code-field" for="codeAutoHintSelect">Prompt hint
+            <select id="codeAutoHintSelect" aria-label="Prompt hint policy">
+              <option value="off">Off</option>
+              <option value="first-turn">First turn</option>
+              <option value="always">Always</option>
+            </select>
+          </label>
+          <label class="code-field code-field-num" for="codeLimitInput">Max results
+            <input id="codeLimitInput" type="number" min="1" max="50" step="1" value="8" aria-label="Max code search results" />
+          </label>
+          <label class="code-field code-field-num" for="codeMinScoreInput">Min score
+            <input id="codeMinScoreInput" type="number" min="0" max="1" step="0.05" value="0.35" aria-label="Minimum similarity score" />
+          </label>
+          <div class="code-field code-field-action">
+            <button id="codeClearLocal" type="button" class="cmd-chip code-mini-btn" title="Delete this folder's local semantic index" disabled>Clear Local Index</button>
+          </div>
+        </div>
+        <div class="code-section code-search-box">
+          <div class="code-search-row">
+            <input id="codeSearchInput" type="text" placeholder="Search code semantically…" aria-label="Semantic code search query" />
+            <button id="codeSearchSubmit" type="button" class="cmd-chip code-mini-btn" disabled>Search</button>
+          </div>
+          <div id="codeSearchResults" class="code-results hidden" role="region" aria-label="Code search results"></div>
+        </div>
+      </div>
     </div>
     <div class="mcp-block is-collapsed">
       <div class="mcp-head">
@@ -82,6 +127,7 @@
           <span class="mcp-chevron" aria-hidden="true"></span>
           <span class="mcp-label">MCP</span>
           <span id="mcpSummary" class="mcp-summary">Loading servers…</span>
+          <span class="mcp-cue" aria-hidden="true">Show</span>
         </button>
         <button id="mcpRefresh" type="button" class="cmd-chip" title="Refresh MCP servers">Refresh</button>
         <button id="mcpSave" type="button" class="cmd-chip" title="Save which servers Grok may use" disabled>Save</button>
@@ -91,6 +137,17 @@
     </div>
   </section>
   <footer class="composer">
+    <div class="composer-pickers">
+      <select id="modelSelect" title="Model" aria-label="Model"></select>
+      <select id="modeSelect" title="Permission mode" aria-label="Permission mode">
+        <option value="bypassPermissions">tools: auto</option>
+        <option value="acceptEdits">edits: auto</option>
+        <option value="auto">auto-review</option>
+        <option value="plan">plan (read-only)</option>
+        <option value="dontAsk">strict</option>
+        <option value="default">ask</option>
+      </select>
+    </div>
     <div class="ctxline"><span id="cwdLabel"></span><span id="statsLabel" class="muted"></span><span id="sessionLabel" class="muted"></span></div>
     <div id="ctxbar" class="ctxbar hidden" role="progressbar" aria-label="Context window usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Estimated context usage"><div class="ctxbar-track"><div id="ctxbarfill" class="ctxbar-fill"></div></div><span id="ctxbarlabel" class="muted"></span></div>
     <div id="queueRow" class="queue hidden"></div>
@@ -103,13 +160,89 @@
   </footer>
   <dialog id="pairDialog" class="pair-dialog" closedby="none" aria-labelledby="pairDialogTitle">
     <h2 id="pairDialogTitle">Pair this device</h2>
-    <p class="muted">Enter the access token printed by <code>grok-build-gui/web/server.js</code> (saved in <code>~/.grok/gui-web-url</code>) to sign in.</p>
+    <p class="muted">Enter the access token printed by <code>grok-build-gui/web/server.js</code> (saved in <code>~/.grok/gui-web-url</code> for random tokens, or supply the value passed via <code>--token</code> / <code>--token-file</code>) to sign in.</p>
     <label for="pairTokenInput">Access token
       <input id="pairTokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="Paste token…" />
     </label>
     <div id="pairError" class="pair-error hidden" role="alert"></div>
     <div class="pair-actions">
       <button id="pairSubmit" type="button" class="send">Pair</button>
+    </div>
+  </dialog>
+  <dialog id="webPrefsDialog" class="prefs-dialog" aria-labelledby="webPrefsTitle">
+    <div class="prefs-head">
+      <h2 id="webPrefsTitle">Web Preferences</h2>
+      <button id="webPrefsClose" type="button" class="icon" title="Close preferences" aria-label="Close preferences">✕</button>
+    </div>
+    <div class="prefs-body">
+      <p id="webPrefsModeNote" class="muted hidden"></p>
+      <label class="prefs-field" for="prefModel">Model
+        <select id="prefModel"><option value="">CLI default</option></select>
+      </label>
+      <label class="prefs-field" for="prefMode">Permission mode
+        <select id="prefMode">
+          <option value="bypassPermissions">Tools: auto</option>
+          <option value="acceptEdits">Edits: auto</option>
+          <option value="auto">Auto-review</option>
+          <option value="plan">Plan (read-only)</option>
+          <option value="dontAsk">Strict</option>
+          <option value="default">Ask</option>
+        </select>
+      </label>
+      <label class="prefs-field" for="prefEffort">Reasoning effort
+        <select id="prefEffort">
+          <option value="">CLI default</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+          <option value="xhigh">xhigh</option>
+        </select>
+      </label>
+      <label class="prefs-field" for="prefTimestamps">Turn timestamps
+        <select id="prefTimestamps">
+          <option value="off">Off</option>
+          <option value="minimal">Minimal (HH:MM)</option>
+          <option value="on">Full (HH:MM:SS)</option>
+        </select>
+      </label>
+      <label class="prefs-check" for="prefShowThinking"><input id="prefShowThinking" type="checkbox" checked /><span>Show thinking trace</span></label>
+      <label class="prefs-check" for="prefStreamPartial"><input id="prefStreamPartial" type="checkbox" checked /><span>Stream partial messages</span></label>
+      <label class="prefs-field" for="prefCompactModel">Summary model (/compact &amp; forks)
+        <input id="prefCompactModel" type="text" placeholder="e.g. grok-4.7-build-fast" />
+      </label>
+      <label class="prefs-field" for="prefMaxHistory">Max history entries (10–1000)
+        <input id="prefMaxHistory" type="number" min="10" max="1000" step="1" value="200" />
+      </label>
+      <h3 class="prefs-subhead">Embeddings &amp; Code Search</h3>
+      <label class="prefs-field" for="prefEmbSource">Index source
+        <select id="prefEmbSource">
+          <option value="auto">Auto (local folder, then shared Kilo)</option>
+          <option value="kilo">Shared Kilo LanceDB only</option>
+          <option value="local">Local folder index only</option>
+          <option value="off">Off</option>
+        </select>
+      </label>
+      <label class="prefs-field" for="prefEmbKiloDb">Kilo LanceDB database
+        <select id="prefEmbKiloDb"><option value="">Auto (folder / workspace)</option></select>
+      </label>
+      <label class="prefs-field" for="prefEmbAutoHint">Prompt hint injection
+        <select id="prefEmbAutoHint">
+          <option value="off">Off</option>
+          <option value="first-turn">First turn of session</option>
+          <option value="always">Always</option>
+        </select>
+      </label>
+      <label class="prefs-field" for="prefEmbLimit">Max search results (1–50)
+        <input id="prefEmbLimit" type="number" min="1" max="50" step="1" value="8" />
+      </label>
+      <label class="prefs-field" for="prefEmbMinScore">Minimum similarity score (0.0–1.0)
+        <input id="prefEmbMinScore" type="number" min="0" max="1" step="0.05" value="0.35" />
+      </label>
+      <p class="muted prefs-cli-note">Executable path, extra CLI args, and workspace trust are configured via server CLI flags (<code>--cwd</code>, <code>--mode</code>, <code>--extra-args</code>, <code>--trust-workspace</code>).</p>
+    </div>
+    <div class="pair-actions">
+      <button id="webPrefsCancel" type="button" class="cmd-chip">Cancel</button>
+      <button id="webPrefsSave" type="button" class="send">Save</button>
     </div>
   </dialog>
   <script src="/public/bridge.js"></script>

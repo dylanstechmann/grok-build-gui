@@ -3,7 +3,7 @@
   "displayName": "Grok Build (private)",
   "description": "Private chat GUI for the Grok Build CLI, using your grok.com subscription.",
   "publisher": "local",
-  "version": "0.8.3",
+  "version": "0.8.4",
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
@@ -256,6 +256,58 @@
           ],
           "default": "off",
           "description": "Display timestamps on conversation turns (off, minimal, or on)."
+        },
+        "grokBuild.embeddings.source": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "kilo",
+            "local",
+            "off"
+          ],
+          "enumDescriptions": [
+            "Prefer a dedicated local folder index if present, otherwise use a compatible shared Kilo LanceDB index.",
+            "Use shared Kilo Code LanceDB indexes only.",
+            "Use this folder's dedicated local semantic index only.",
+            "Disable semantic code search and prompt hints."
+          ],
+          "default": "auto",
+          "description": "Code search embeddings index source (auto, kilo, local, or off)."
+        },
+        "grokBuild.embeddings.kiloDb": {
+          "type": "string",
+          "default": "",
+          "description": "Optional specific Kilo LanceDB database directory name to query. Empty auto-selects by folder or workspace root."
+        },
+        "grokBuild.embeddings.autoHint": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "off",
+            "first-turn",
+            "always"
+          ],
+          "enumDescriptions": [
+            "Never prepend a [Code search] hint to prompts.",
+            "Prepend a [Code search] hint on the first turn of a session only.",
+            "Prepend a [Code search] hint on every turn when the index and proxy are ready."
+          ],
+          "default": "first-turn",
+          "description": "When to prepend a [Code search] CLI hint to prompts in trusted workspaces (off, first-turn, or always)."
+        },
+        "grokBuild.embeddings.searchLimit": {
+          "type": "number",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Maximum number of code search matches returned per query (1-50)."
+        },
+        "grokBuild.embeddings.searchMinScore": {
+          "type": "number",
+          "default": 0.35,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Minimum cosine similarity score for code search results (0.0-1.0)."
         }
       }
     }

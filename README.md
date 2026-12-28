@@ -1,6 +1,6 @@
 # Grok Build GUI (VS Code extension + Web / iPhone PWA)
 
-> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.3`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
+> **Personal hobby & learning project.** Built with AI-assisted development to provide a zero-dependency local chat GUI and VS Code extension (`v0.8.4`) for the [Grok Build CLI](https://x.ai/cli). It drives the already-signed-in `grok` binary on your local/container grok.com subscription — no separate API keys or extra stored credentials.
 
 ## What it does
 
@@ -29,20 +29,29 @@
   that preserve composer drafts, plus collapsible drawers (collapsed by default
   for an uncluttered chat viewport) for:
   - **Commands**: an in-flow, resizable command & skill browser (`Shorter` /
-    `Taller` presets plus vertical drag handle) covering `/plan`,
-    `/deep-planning` (`/deepplan`), `/review`, `/review-team`, `/boost`,
-    `/search`, `/mcp`, `/context-window`, `/usage`, `/settings`, `/history`,
-    `/login`, `/logout`, `/privacy`, `/timestamps`, `/always-approve`,
-    `/auto-review`, `/multiline`, `/compact`, `/model`, `/new`, `/export`,
-    `/effort`, `/skills`, aliases (`/cost`, `/config`, `/preferences`, `/prefs`,
-    `/ml`, `/yolo`, `/auto`, `/m`, `/md`), and user-invocable `SKILL.md` skills
-    discovered from `~/.grok/skills/` and (in trusted workspaces)
-    `<workspace>/.grok/skills/`. Navigate with ↑↓, Tab completes, Enter sends.
-    Unknown slash commands are passed through to the CLI as literal text.
-  - **Code Search** (`lib/semantic.js`): optional local semantic code search
-    and workspace-root shared Kilo LanceDB fallback via a local embedding proxy
-    (`http://127.0.0.1:8311/healthz`), with explicit proxy-start recovery hints
-    and no indexing on open.
+    `Taller` presets plus top vertical drag/keyboard resize handle) covering
+    `/plan`, `/deep-planning` (`/deepplan`), `/review`, `/review-team`,
+    `/boost`, `/search`, `/mcp`, `/context-window`, `/usage`, `/settings`,
+    `/history`, `/login`, `/logout`, `/privacy`, `/timestamps`,
+    `/always-approve`, `/auto-review`, `/multiline`, `/compact`, `/model`,
+    `/new`, `/export`, `/effort`, `/skills`, aliases (`/cost`, `/config`,
+    `/preferences`, `/prefs`, `/ml`, `/yolo`, `/auto`, `/m`, `/md`), and
+    user-invocable `SKILL.md` skills discovered from `~/.grok/skills/` and (in
+    trusted workspaces) `<workspace>/.grok/skills/`. Navigate with ↑↓, Tab
+    completes (preserving zero-arg commands without trailing spaces), Enter
+    sends. Multiline arguments/code fences after steering and skill commands are
+    preserved verbatim. Unknown slash commands are passed through to the CLI as
+    literal text.
+  - **Code Search & Embeddings Controls** (`lib/semantic.js`, `lib/code-index.js`):
+    optional local semantic code search and shared Kilo LanceDB integration via
+    the local embedding proxy (`http://127.0.0.1:8311/healthz`), featuring source
+    selection (`auto` / `kilo` / `local` / `off`), Kilo DB picker with subfolder
+    `--prefix` filtering, live `/healthz` telemetry + trusted `Start Proxy` /
+    `Stop Proxy` / `Check` / `Copy Cmd`, two-step confirmed `Build Index` /
+    `Re-index` / `Clear Local Index` with live batch progress & `Cancel`,
+    configurable `[Code search]` prompt hint injection (`off` / `first-turn` /
+    `always`), `Max results` / `Min score` controls, and a dedicated inline
+    search box returning structured clickable `file:line` results.
   - **MCP Servers** (`lib/mcp-selection.js`): lists configured Grok MCP servers
     via `grok mcp list` (stripping command paths, URLs, and tokens) and toggles
     individual servers cleanly via official `grok mcp enable <name>` /
@@ -51,12 +60,16 @@
 - **Unfocused-window completion alerts (VS Code)**: shows an information toast
   with a **Show** button when a turn completes or errors while the VS Code
   window is unfocused.
-- **Context window / stats**: composer footer shows cumulative turns, cache-aware
-  token counts, cost, and context-window usage percentage (populated via stream
-  metadata, `~/.grok/models_cache.json`, and `grok usage <session-id>`).
-- **Settings panel** (⚙ button or `/settings`): multi-tab editor panel with
-  General, Auth, History, and About tabs, dirty-form protection, persistent
-  validation alerts, and quote-aware `extraArgs`.
+- **Context window / stats**: composer footer shows model & permission-mode
+  pickers (keeping the topbar compact and single-row in narrow 300–360px
+  sidebars), cumulative turns, cache-aware token counts, cost, and
+  context-window usage percentage (populated via stream metadata,
+  `~/.grok/models_cache.json`, and `grok usage <session-id>`).
+- **Settings panel & Web Preferences** (⚙ button or `/settings` / `/preferences`):
+  multi-tab VS Code editor panel (General + Embeddings, Auth, History, About)
+  with dirty-form protection, unsaved-change Back confirmation, persistent
+  validation alerts, and quote-aware `extraArgs`; plus an interactive **Web
+  Preferences** modal dialog in standalone Web / PWA mode.
 - `Grok: Ask About Selection` (`Ctrl+Alt+A` / `Cmd+Alt+A`) from the editor
   context menu or keyboard shortcut.
 - `Grok: Use Terminal Output as Context` copies terminal selection, falling back
@@ -110,11 +123,11 @@ commands below work in both the VS Code extension and the standalone Web GUI.
 | `/review [target]` | Review the current changes and fix problems found in this turn |
 | `/review-team [target]` | Review correctness, security, and tests, then fix clear problems in this turn |
 | `/boost [task]` | Work autonomously until the task is done or truly blocked |
-| `/search <question>` | Search the workspace via the local code index or shared Kilo index (trusted workspaces only) |
+| `/search <question>` | Search the workspace via the local code index or shared Kilo index (trusted workspaces only; executes immediately even while a turn is busy) |
 | `/mcp` | List MCP servers configured for Grok (updates the MCP drawer and emits a redacted summary notice for chat & Live IPC) |
-| `/context-window` | Show context window size + % used |
-| `/usage` (`/cost`) | Session token/cost totals via `grok usage <sid>` |
-| `/settings` (`/config`, `/prefs`) | Open the settings panel (VS Code) or show CLI config info (Web) |
+| `/context-window` | Show context window size + % used (executes immediately even while busy) |
+| `/usage` (`/cost`) | Session token/cost totals via `grok usage <sid>` (executes immediately even while busy) |
+| `/settings` (`/config`, `/preferences`, `/prefs`) | Open the Settings panel (VS Code) or the interactive Web Preferences dialog (Web) |
 | `/history` | Open the conversation history overlay (search, pin, fork, export, delete) |
 | `/login` | Launch `grok login --device-auth` in a terminal (or show instructions in Web) |
 | `/logout` | Run the real `grok logout` and mark signed out |
@@ -175,20 +188,34 @@ accordion behavior):
   without touching your draft.
 - **Commands drawer**: click **Commands** (or type `/`) to open the in-flow
   command/skill list. Resize it with **Shorter** / **Taller** or by dragging
-  the resize bar underneath. Pressing Enter while browsing normal text or
-  `/search <query>` submits your message cleanly instead of overwriting it.
+  the resize bar at the **top** of the Commands drawer (or focusing the handle
+  and pressing `ArrowUp` / `ArrowDown` / `Home` / `End`). Pressing Enter while
+  browsing normal text or `/search <query>` submits your message cleanly
+  instead of overwriting it.
 - **Code Search & local embedding proxy**: optional local semantic search uses
-  a local embedding proxy at `http://127.0.0.1:8311/healthz` and never reads an
-  API key from the extension. If the focused folder has no dedicated local or
-  shared Kilo LanceDB index (`~/.local/state/kilo/indexing/lancedb`), it falls
-  back to a shared Kilo index on the workspace root without rebuilding it.
-  - Start the local proxy (when installed in your workspace):
-    `python3 .agent-tools/semantic-search/embedding-proxy/proxy.py`
-  - Override the system Node binary used for external LanceDB helpers (bypassing
-    VS Code's Electron `process.execPath`): set `SEMANTIC_NODE=/path/to/node`.
-  - Opening the view never triggers indexing; **Refresh** builds a local index
-    only on demand in trusted workspaces (and is disabled while the proxy is
-    down or when a shared Kilo index is active).
+  a local embedding proxy at `http://127.0.0.1:8311/healthz` and passes
+  `--proxy-only` so the extension never reads an API key. Choose `Auto`,
+  `Shared Kilo`, `Local`, or `Off`, select a specific Kilo LanceDB database
+  (discovered via `kilo-query.js --list`), configure `[Code search]` prompt
+  hint injection (`off` / `first-turn` / `always`), set `Max results` (`1–50`)
+  and `Min score` (`0.0–1.0`), or search directly from the inline Code Search
+  box with clickable `file:line` results.
+  - Start the local proxy manually (or via trusted **Start Proxy** / **Stop Proxy**
+    buttons in the Code drawer):
+    `(set -m; python3 /workspace/.agent-tools/semantic-search/embedding-proxy/proxy.py > /tmp/embedding-proxy.log 2>&1 &)`
+  - Supported environment overrides for shared semantic helpers:
+    - `SEMANTIC_NODE=/path/to/node` — system Node binary for external LanceDB
+      helpers (bypassing VS Code's Electron `process.execPath`).
+    - `KILO_LANCE_ROOT=/path/to/lancedb` — override the Kilo LanceDB root
+      directory (`~/.local/state/kilo/indexing/lancedb`).
+    - `KILO_LANCE_ENTRY=/path/to/@lancedb/lancedb/dist/index.js` — override the
+      `@lancedb/lancedb` JS entry point used by `kilo-query.js`.
+  - Opening the view never triggers indexing. **Check** re-probes `/healthz`
+    and index stats fresh; **Build Index** / **Re-index** requires two-step
+    confirmation, streams live batch progress, switches to **Cancel** while
+    indexing, and allows building a dedicated local folder index even when a
+    workspace-wide, incompatible, or empty Kilo DB exists; **Clear Local Index**
+    also requires two-step confirmation.
 - **MCP Servers drawer**: lists servers from `grok mcp list` (names, transport,
   and enabled state only) and saves checkbox toggles via `grok mcp enable <name>`
   and `grok mcp disable <name>` for changed servers only, then refreshes from
@@ -210,6 +237,11 @@ accordion behavior):
 | `grokBuild.reasoningEffort` | user/workspace | CLI default | `low`, `medium`, `high`, or `xhigh` |
 | `grokBuild.maxHistory` | user/workspace | `200` | Maximum saved conversations per workspace (`10`–`1000`) |
 | `grokBuild.timestamps` | user/workspace | `off` | Turn timestamps (`off`, `minimal`, `on`) |
+| `grokBuild.embeddings.source` | user/workspace | `auto` | Code search index source (`auto`, `kilo`, `local`, `off`) |
+| `grokBuild.embeddings.kiloDb` | user/workspace | `""` | Optional specific Kilo LanceDB database directory name (empty = auto-select) |
+| `grokBuild.embeddings.autoHint` | application | `first-turn` | When to prepend `[Code search]` CLI hints in trusted workspaces (`off`, `first-turn`, `always`) |
+| `grokBuild.embeddings.searchLimit` | user/workspace | `8` | Max code search matches per query (`1`–`50`) |
+| `grokBuild.embeddings.searchMinScore` | user/workspace | `0.35` | Minimum cosine similarity score (`0.0`–`1.0`) |
 
 ## Web GUI & iPhone Home Screen PWA (no VS Code reload)
 
@@ -236,10 +268,21 @@ the URL immediately, exchanges the token at `POST /api/auth` for a 24-hour
 `HttpOnly; SameSite=Strict` session cookie (`grok_sid`) plus `X-Grok-CSRF`
 header (revocable via CSRF-protected `POST /api/auth/logout`), and
 automatically falls back to a per-tab `sessionStorage` token inside cross-site
-VS Code Simple Browser iframes. Query-string `?t=` token authentication is
-restricted strictly to `GET /api/events`; all other `/api/*` endpoints require
-session cookies (plus `X-Grok-CSRF` on mutations) or `X-Grok-Token` /
+VS Code Simple Browser iframes (requesting a short-lived single-use
+`POST /api/events/ticket` for SSE connections so the long-lived token stays out
+of query strings). Legacy `?t=` query-string token authentication is restricted
+strictly to `GET /api/events`; all other `/api/*` endpoints require session
+cookies (plus `X-Grok-CSRF` on mutations) or `X-Grok-Token` /
 `Authorization: Bearer`.
+
+Click ⚙ (or run `/settings` / `/preferences`) in Web mode to open the
+interactive **Web Preferences** modal (model, unlocked permission mode,
+reasoning effort, timestamps, thinking trace, streaming, summary model, max
+history, and embeddings controls). Without `--trust-workspace`, the web server
+defaults to read-only `plan` mode and refuses elevated modes
+(`bypassPermissions`, `acceptEdits`, `auto`); passing `--mode <mode>` locks the
+permission mode server-side (rejecting `setMode`, `/always-approve`, and
+`/auto-review` escalations with HTTP `403`).
 
 ### Tailscale Serve + iPhone Home Screen PWA
 
@@ -286,7 +329,7 @@ tailscale serve --bg http://127.0.0.1:8765
 | `--port <n>` | `8765` | Listen port (auto-retries +10 on `EADDRINUSE`) |
 | `--bind <ip>` | `127.0.0.1` | Bind IP (non-loopback rejected without `--allowed-hosts`/`--public-origin`) |
 | `--token <str>` / `--token-file <path>` | random 32-hex | Access token (`>= 16` chars enforced; omitted from stdout and `~/.grok/gui-web-url`) |
-| `--mode <mode>` | `bypassPermissions` | Explicit permission mode (fail-closed on invalid values; overrides saved state) |
+| `--mode <mode>` | `plan` (or `bypassPermissions` with `--trust-workspace`) | Lock permission mode server-side (fail-closed on invalid values or elevated modes without `--trust-workspace`; rejects runtime escalations with HTTP 403) |
 | `--allowed-hosts <csv>` | loopback only | Additional allowed `Host` headers |
 | `--public-origin <csv>` | same host only | Additional allowed `Origin` URLs (e.g. Tailscale Serve HTTPS origin; rejects non-loopback `http://` downgrade) |
 | `--allow-simple-browser` | `false` | Omit `X-Frame-Options` and set CSP `frame-ancestors` for VS Code Simple Browser |
@@ -393,6 +436,11 @@ Every request enforces loopback `Host` and `Origin` headers plus
 
 ## Version history
 
+### 0.8.4
+- **Rich Embeddings & Code Search Controls**: added `lib/code-index.js` shared orchestration, 5 VS Code settings (`grokBuild.embeddings.source`, `kiloDb`, `autoHint` application-scoped, `searchLimit`, `searchMinScore`), Settings panel Embeddings section, interactive **Web Preferences `<dialog>`** (replacing the static Web `⚙` / `/settings` notice), full `/healthz` proxy telemetry + trusted `Start Proxy`/`Stop Proxy`/`Check`/`Copy Cmd`, Kilo DB discovery & picker (`kilo-query.js --list`) with subfolder `--prefix` filtering, `--proxy-only` fail-closed queries/indexing, two-step confirmed `Build Index`/`Re-index`/`Clear Local Index` with live batch progress & `Cancel`, dedicated inline Semantic Search box decoupled from composer draft, and structured clickable `file:line` search results (with line-jump in VS Code).
+- **Correctness, Reliability & Security Hardening**: fixed `semantic.dispose()` to return a bounded `Promise` awaiting child termination and `.refresh.lock` cleanup (awaited along with pre-captured summary/turn child exits in `extension.js:deactivate()` and `web/server.js:shutdown()`), fixed `lib/semantic.js` `indexRoot`/`kiloRoot` guard, slash-collision & dot-folder index naming, negative caching + 64-entry LRU on Kilo stats, stale Web SSE `lastCodeStatus` re-probing, server-side `--mode` locking + `!trustWorkspace` `plan` default (HTTP 403 on escalation), bounded LRU/byte-capped `transcriptCache` & 4 MiB `eventBuffer` in `web/server.js`, short-lived single-use `POST /api/events/ticket` for token-mode SSE, strict `isSafeExternalUrl()` (`https:`/loopback, no userinfo/control chars), `workspaceCwd` exclusion in `resolveBinary()`, multiline slash preservation via `splitSlashInput()`, immediate execution of read-only `/search`/`/usage`/`/context-window` while busy, `sendPending` for turn-launching slash/steering commands, and silent-boot MCP list + cold-start `listRes.ok` checks in `saveMcpSelection()`.
+- **Startup Performance, Narrow-Sidebar Layout & Accessibility**: deferred `registerSkills()` and `refreshCliInfo()` off `onStartupFinished` until first webview/command/Live-IPC use, raised streaming `persistTranscriptSoon()` cadence to 3s (still flushing on turn boundaries & deactivate), moved `#modelSelect`/`#modeSelect` to a compact composer picker row (single-row topbar at 360px), replaced `.mcp-toggle::after` with explicit `aria-hidden` `.mcp-cue` spans, raised `settings.css` `--target-size` to `28px` + unsaved-edit Back confirmation dialog, added keyboard-scrollable `tabindex="0" role="region"` on code/diff/tool `<pre>` blocks, inline diff expand toggles, `.edit-prompt` padding clearance, truncated history `title` tooltips, `argsHint` rendering, and zero-arg slash completion without trailing spaces.
+
 ### 0.8.3
 - **Workbench UX, accessibility & light/dark theming**: collapsed `Commands`, `Code`, and `MCP` drawers by default with narrow-sidebar accordion toggling, added `<meta name="color-scheme" content="light dark" />` and adaptive `light-dark(...)` host-first fallbacks across all controls (fixing light-mode contrast even without `theme.css`), added a vertical drag handle + working `Shorter`/`Taller` sizing with focus preservation on `#slash-menu`, fixed pinned `Commands` Enter/Tab/Arrow interception so normal messages and `/search <query>` submit cleanly, removed redundant `Skills` chip and preserved composer drafts across all quick-action chips, hid empty `#ctxbar`, raised desktop hit targets to `28px` and enforced `44×44px` coarse-pointer touch targets (excluding checkboxes via hit-area labels), synced `#mcpBtn` `aria-expanded`/`.active`, added live `#mcpSummary`/`Save *` dirty state and in-flight disabling, and cleared `#nowBar` `currentToolName` on `tool_end`/`turn_error`/`clear`.
 - **Semantic code search & MCP hardening**: removed top-level `require()` of external workspace scripts in `lib/semantic.js`, added injectable `createSemanticClient()` factory, canonical `realpath` containment, numeric semver `resolveNodeBin()`, workspace-root shared Kilo index fallback, POSIX `shellQuote()` + `--` delimiters, detached `SIGTERM→SIGKILL` process tracking + `dispose()`, async `fs.promises` I/O, atomic temp-file+`link` `.refresh.lock` with child PID, `{ fresh: true }` proxy checks, `{ hintOnly: true }` fast-path, and structured redacted diagnostics. Replaced cross-tool JSONC/TOML patching in `lib/mcp-selection.js` with official `grok mcp enable`/`disable` CLI subcommands for changed servers only, gated Web `listMcp` on `--trust-workspace`, added monotonic sequence guards, and emitted `/mcp` text notices for Live IPC.
@@ -430,7 +478,7 @@ npm test                           # unit + integration tests (node:test) + smok
 for f in extension.js lib/*.js media/*.js web/server.js web/public/*.js test/*.js; do node --check "$f"; done
 npm run test:e2e                   # real-Chromium desktop/300px-sidebar/iPhone + fallback contrast audit
 npm run package                    # build zero-dependency .vsix
-code --install-extension grok-build-gui-0.8.3.vsix --force
+code --install-extension grok-build-gui-0.8.4.vsix --force
 ```
 
 > **Upgrading in VS Code / Dev Containers:** After running
@@ -439,11 +487,12 @@ code --install-extension grok-build-gui-0.8.3.vsix --force
 > updated extension bundle (no rebuild step required).
 
 `lib/events.js`, `lib/cli.js`, `lib/session.js`, `lib/history.js`, `lib/slash.js`,
-`lib/live-ipc.js`, `lib/semantic.js`, and `lib/mcp-selection.js` have zero VS Code
-dependencies; `media/` holds the webview (no build step, no runtime dependencies).
+`lib/live-ipc.js`, `lib/semantic.js`, `lib/code-index.js`, and
+`lib/mcp-selection.js` have zero VS Code dependencies; `media/` holds the
+webview (no build step, no runtime dependencies).
 
 ## Verification & Credits
 
-- **Agent-run automated checks:** `npm test` (unit, reliability, security, semantic search, MCP, UI, Web, Live IPC, and PWA suites against mocked CLI fixtures + `test/smoke.js`), syntax checks (`node --check`), real-Chromium Playwright audits (`npm run test:e2e`), sidebar preview screenshot inspection, and multi-lens AI code reviews.
+- **Agent-run automated checks:** `npm test` (unit, reliability, security, semantic search, MCP, UI, Web, Live IPC, PWA, and optional read-only real-CLI contract suites + `test/smoke.js`), syntax checks (`node --check`), real-Chromium Playwright audits (`npm run test:e2e`), sidebar preview screenshot inspection, secret scanning (`secrets-guard`), and multi-lens AI code reviews.
 - **Owner-performed checks:** Interactive `grok` subscription usage inside VS Code / iPhone PWA and project direction/review.
 - **Credits & attribution:** Built around the **Grok Build CLI** (xAI), **Visual Studio Code Extension API**, and **Node.js**, with optional read-only integration for **Kilo Code** LanceDB codebase indexes and local semantic-search tooling, developed with AI coding assistance.

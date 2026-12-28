@@ -36,10 +36,12 @@ const {
   serializeSlashCommandsForUi,
   buildSteerPrompt,
   steerEffortOverride,
+  splitSlashInput,
   clipSkillText,
   skillMenuDescription,
 } = require('../lib/slash');
 const semanticApi = require('../lib/semantic');
+const { createCodeIndexController, normalizeEmbeddingsConfig } = require('../lib/code-index');
 const mcpSelection = require('../lib/mcp-selection');
 const {
   computeSessionStats,
@@ -81,12 +83,18 @@ const MIME = {
 
 const MIN_TOKEN_LENGTH = 16;
 const MAX_EVENT_BUFFER = 2000;
+const MAX_EVENT_BUFFER_BYTES = 4 * 1024 * 1024;
+const TRUSTED_TRANSCRIPT_CACHE_MAX = 32;
+const UNTRUSTED_TRANSCRIPT_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const SSE_PING_MS = 15000;
 const MAX_SSE_BACKPRESSURE_BYTES = 1024 * 1024;
 const AUTH_RATE_LIMIT_MAX = 10;
 const AUTH_RATE_LIMIT_WINDOW_MS = 60 * 1000;
 const MAX_SESSIONS = 64;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SSE_TICKET_TTL_MS = 30 * 1000;
+const MAX_SSE_TICKETS = 128;
+const ELEVATED_MODES = new Set(['bypassPermissions', 'acceptEdits', 'auto']);
 const ALLOWED_PUSH_SUFFIXES = [
   '.push.apple.com',
   '.push.services.mozilla.com',
@@ -350,7 +358,7 @@ function formatUsage() {
     '  --bind <ip>                Bind address (default: 127.0.0.1; non-loopback requires --allowed-hosts or --public-origin)',
     '  --token <secret>           Access token (>= 16 chars; default: random 32-hex; omitted from stdout & ~/.grok/gui-web-url)',
     '  --token-file <path>        Read access token (>= 16 chars) from file (omitted from stdout & ~/.grok/gui-web-url)',
-    '  --mode <mode>              Permission mode: ' + PERMISSION_MODES.join(', '),
+    '  --mode <mode>              Lock permission mode: ' + PERMISSION_MODES.join(', ') + ' (default: plan unless --trust-workspace; elevated modes require --trust-workspace)',
     '  --allowed-hosts <csv>      Additional allowed Host headers (e.g. myhost.tailnet.ts.net)',
     '  --public-origin <csv>      Additional allowed Origin headers (e.g. https://myhost.tailnet.ts.net)',
     '  --allow-simple-browser     Allow VS Code Simple Browser framing (CSP frame-ancestors)',
@@ -364,7 +372,7 @@ function formatUsage() {
     '  --notify-webhook <url>     POST webhook notification (e.g. ntfy/Pushover) on turn end/error',
     '',
     'Notes:',
-    '  - Query-string ?t= auth is accepted only on GET /api/events; other /api/* routes use cookies+CSRF or X-Grok-Token/Bearer.',
+    '  - SSE uses session cookies or single-use POST /api/events/ticket (query ?t= fallback is restricted strictly to GET /api/events).',
     '  - Sessions expire after 24h and can be revoked via CSRF-protected POST /api/auth/logout.',
     '  - Passing --trust-workspace also starts the loopback Live IPC server (~/.grok/gui-live/<hash>-<pid>.json).',
   ].join('\n');
@@ -515,6 +523,9 @@ function parseCliArgs(argv) {
   if (!isLoopbackBind(out.bind) && !out.allowedHosts.length && !out.publicOrigins.length) {
     throw new Error(`Refusing non-loopback --bind "${out.bind}" without --allowed-hosts or --public-origin.`);
   }
+  if (out.hasExplicitMode && ELEVATED_MODES.has(out.mode) && !out.trustWorkspace) {
+    throw new Error(`Refusing elevated --mode "${out.mode}" without --trust-workspace.`);
+  }
   // Validate public origins early (fail closed)
   normalizePublicOrigins(out.publicOrigins);
   return out;
@@ -573,6 +584,9 @@ function createWebServer(options) {
     throw new Error(`Invalid mode "${opts.mode}". Valid modes: ${PERMISSION_MODES.join(', ')}`);
   }
   const hasExplicitMode = Boolean(opts.hasExplicitMode || (typeof opts.mode === 'string' && opts.mode.length > 0));
+  if (hasExplicitMode && ELEVATED_MODES.has(opts.mode) && !trustWorkspace) {
+    throw new Error(`Refusing elevated mode "${opts.mode}" without trustWorkspace.`);
+  }
 
   let TOKEN;
   if (opts.token !== undefined && opts.token !== null && opts.token !== '') {
@@ -610,7 +624,6 @@ function createWebServer(options) {
   const SUBS_FILE = path.join(HOME, '.grok', 'web-push-subs.json');
   const spawnFn = opts.spawn || defaultSpawn;
   const semantic = opts.semantic || semanticApi.createSemanticClient({ workspaceRoot: CWD, logger: log });
-  let codeHint = '';
   const headersBase = buildSecurityHeaders({ allowSimpleBrowser });
   const serverBootId = crypto.randomBytes(8).toString('hex');
 
@@ -621,10 +634,12 @@ function createWebServer(options) {
   let session = { sessionId: null, transcript: [] };
   let conversations = [];
   const transcriptCache = new Map();
+  const transcriptCacheSizes = new Map();
+  let transcriptCacheBytes = 0;
   let activeConversationId = null;
   let config = {
     model: '',
-    mode: hasExplicitMode ? opts.mode : 'bypassPermissions',
+    mode: hasExplicitMode ? opts.mode : (trustWorkspace ? 'bypassPermissions' : 'plan'),
     showThinking: true,
     reasoningEffort: '',
     timestamps: 'off',
@@ -635,12 +650,15 @@ function createWebServer(options) {
     maxHistory: typeof opts.maxHistory === 'number' && Number.isFinite(opts.maxHistory)
       ? Math.max(10, Math.min(1000, Math.floor(opts.maxHistory)))
       : 200,
+    embeddings: normalizeEmbeddingsConfig({}),
   };
   let models = [];
   let defaultModel = '';
   let auth = 'unknown';
   let running = false;
   let preSpawnTurnId = 0;
+  let preSpawnAbort = null;
+  let hintSentForSessionId = null;
   let shuttingDown = false;
   let summarizing = false;
   let forking = false;
@@ -653,14 +671,12 @@ function createWebServer(options) {
   let lastMcpServers = null;
   let mcpListSeq = 0;
   let mcpSaveQueue = Promise.resolve();
-  let codeStatusSeq = 0;
   let skillRefreshSeq = 0;
-  let lastCodeStatus = null;
-  let codeStatusProbed = false;
   let historyQueue = Promise.resolve();
   const deletedHistoryIds = new Set();
   let eventSeq = 0;
   const eventBuffer = [];
+  let eventBufferBytes = 0;
   let sessionStats = null;
   let lastContextWindow = null;
   let compactSeed = null;
@@ -668,6 +684,7 @@ function createWebServer(options) {
   const clients = new Map(); // res -> { sid }
   const activeHelperProcs = new Set();
   const sessions = new Map(); // sid -> { sid, csrf, createdAt }
+  const sseTickets = new Map(); // ticket -> { sid, mode, expiresAt }
   const authRateHits = new Map(); // ip -> number[] timestamps
 
   let liveIpc = trustWorkspace
@@ -859,18 +876,76 @@ function createWebServer(options) {
     }
   }
 
+  function estimateEntriesBytes(entries) {
+    try { return Buffer.byteLength(JSON.stringify(entries || []), 'utf8'); }
+    catch (_) { return 1024; }
+  }
+
+  function evictTranscriptCacheEntry(id) {
+    if (!transcriptCache.has(id)) return;
+    transcriptCache.delete(id);
+    const sz = transcriptCacheSizes.get(id) || 0;
+    transcriptCacheSizes.delete(id);
+    transcriptCacheBytes = Math.max(0, transcriptCacheBytes - sz);
+  }
+
+  function clearTranscriptCache() {
+    transcriptCache.clear();
+    transcriptCacheSizes.clear();
+    transcriptCacheBytes = 0;
+  }
+
+  function cacheTranscript(id, entries) {
+    if (!id || !Array.isArray(entries)) return;
+    evictTranscriptCacheEntry(id);
+    const bytes = estimateEntriesBytes(entries);
+    transcriptCache.set(id, entries);
+    transcriptCacheSizes.set(id, bytes);
+    transcriptCacheBytes += bytes;
+
+    if (trustWorkspace) {
+      while (transcriptCache.size > TRUSTED_TRANSCRIPT_CACHE_MAX) {
+        let dropKey = null;
+        for (const k of transcriptCache.keys()) {
+          if (k !== activeConversationId && k !== id) { dropKey = k; break; }
+        }
+        if (!dropKey) break;
+        evictTranscriptCacheEntry(dropKey);
+      }
+    } else {
+      while (transcriptCacheBytes > UNTRUSTED_TRANSCRIPT_CACHE_MAX_BYTES && transcriptCache.size > 1) {
+        let dropKey = null;
+        for (const k of transcriptCache.keys()) {
+          if (k !== activeConversationId && k !== id) { dropKey = k; break; }
+        }
+        if (!dropKey) break;
+        evictTranscriptCacheEntry(dropKey);
+      }
+    }
+  }
+
+  function getCachedTranscript(id) {
+    if (!transcriptCache.has(id)) return undefined;
+    const val = transcriptCache.get(id);
+    transcriptCache.delete(id);
+    transcriptCache.set(id, val);
+    return val;
+  }
+
   function snapshot() {
     return {
       model: config.model || defaultModel || '',
       configuredModel: config.model || '',
       models,
       mode: config.mode,
+      modeLocked: hasExplicitMode,
       showThinking: config.showThinking,
       reasoningEffort: config.reasoningEffort || '',
       timestamps: config.timestamps || 'off',
       streamPartial: config.streamPartial !== false,
       compactModel: config.compactModel || '',
       maxHistory: config.maxHistory,
+      embeddings: normalizeEmbeddingsConfig(config.embeddings),
       hasCompactSeed: Boolean(compactSeed),
       sessionId: session.sessionId,
       activeConversationId,
@@ -879,17 +954,17 @@ function createWebServer(options) {
       busy: running,
       summarizing,
       auth,
-      trusted: true, // Web server can always run turns; workspace-specific skills/history are gated by trustWorkspace
+      trusted: true, // Web server can always run turns; workspace-specific skills/history/elevated modes are gated by trustWorkspace
       workspaceTrusted: trustWorkspace,
       cwd: CWD,
       skills: discoveredSkills.map((sk) => ({ cmd: '/' + sk.name, desc: clipSkillText(sk.description) })),
       slashCommands: webSlashList,
-      capabilities: { openFile: false, history: true, settingsPanel: false, fileContext: false, export: true },
+      capabilities: { openFile: false, history: true, settingsPanel: false, fileContext: false, export: true, webPreferences: true },
     };
   }
 
   function grokPath() {
-    return resolveBinary(opts.executablePath || '', HOME, process.env);
+    return resolveBinary(opts.executablePath || '', HOME, process.env, undefined, CWD);
   }
 
   function grokEnv() {
@@ -913,7 +988,7 @@ function createWebServer(options) {
         for (const c of entry.conversations) {
           if (!isPlainObject(c) || typeof c.id !== 'string' || !SAFE_ID_RE.test(c.id)) continue;
           const cleanTranscript = Array.isArray(c.transcript) ? sanitizeTranscriptEvents(c.transcript) : null;
-          if (cleanTranscript) transcriptCache.set(c.id, cleanTranscript);
+          if (cleanTranscript) cacheTranscript(c.id, cleanTranscript);
           conversations.push(historyMetadata({
             id: c.id,
             title: typeof c.title === 'string' ? c.title.slice(0, 200) : 'Untitled',
@@ -931,7 +1006,7 @@ function createWebServer(options) {
       if (typeof cfgObj.model === 'string' && (!cfgObj.model || isSafeCliValue(cfgObj.model))) {
         config.model = cfgObj.model;
       }
-      if (!hasExplicitMode && PERMISSION_MODES.includes(cfgObj.mode)) {
+      if (!hasExplicitMode && PERMISSION_MODES.includes(cfgObj.mode) && (trustWorkspace || !ELEVATED_MODES.has(cfgObj.mode))) {
         config.mode = cfgObj.mode;
       }
       if (typeof cfgObj.showThinking === 'boolean') config.showThinking = cfgObj.showThinking;
@@ -945,6 +1020,9 @@ function createWebServer(options) {
       }
       if (opts.maxHistory === undefined && typeof cfgObj.maxHistory === 'number' && Number.isFinite(cfgObj.maxHistory)) {
         config.maxHistory = Math.max(10, Math.min(1000, Math.floor(cfgObj.maxHistory)));
+      }
+      if (isPlainObject(cfgObj.embeddings)) {
+        config.embeddings = normalizeEmbeddingsConfig(cfgObj.embeddings);
       }
     }
     if (session.transcript.length > 0) {
@@ -1109,19 +1187,49 @@ function createWebServer(options) {
     }
     pruneExpiredSessions();
     const seq = ++eventSeq;
-    const entry = Object.freeze({ seq, epoch: conversationEpoch, msg: message });
+    const jsonStr = JSON.stringify(message);
+    const bytes = Buffer.byteLength(jsonStr, 'utf8');
+    const entry = Object.freeze({ seq, epoch: conversationEpoch, msg: message, bytes });
     eventBuffer.push(entry);
-    if (eventBuffer.length > MAX_EVENT_BUFFER) eventBuffer.shift();
+    eventBufferBytes += bytes;
+    while (eventBuffer.length > MAX_EVENT_BUFFER || (eventBufferBytes > MAX_EVENT_BUFFER_BYTES && eventBuffer.length > 1)) {
+      const removed = eventBuffer.shift();
+      if (removed && typeof removed.bytes === 'number') {
+        eventBufferBytes = Math.max(0, eventBufferBytes - removed.bytes);
+      }
+    }
     const idStr = `${serverBootId}:${conversationEpoch}:${seq}`;
-    const frame = `id: ${idStr}\ndata: ${JSON.stringify(message)}\n\n`;
+    const frame = `id: ${idStr}\ndata: ${jsonStr}\n\n`;
     for (const res of Array.from(clients.keys())) {
       writeSseFrame(res, frame);
     }
   }
 
-  function notice(text) {
-    recordAndBroadcast({ type: 'event', event: { kind: 'addNotice', text: String(text || '') } });
+  function notice(text, meta) {
+    const ev = {
+      kind: 'addNotice',
+      text: String(text || ''),
+      ...(meta && meta.isSearch ? { isSearch: true, results: Array.isArray(meta.results) ? meta.results : [] } : {}),
+    };
+    recordAndBroadcast({ type: 'event', event: ev });
   }
+
+  const codeIndex = createCodeIndexController({
+    getSemantic: () => semantic,
+    getCwd: () => CWD,
+    getWorkspaceRoot: () => CWD,
+    isTrusted: () => trustWorkspace,
+    getConfig: () => config.embeddings,
+    postCodeStatus: (payload) => { broadcastRaw(payload); },
+    postSearchResult: (payload) => { broadcastRaw(payload); },
+    postNotice: (text, _target, meta) => { notice(text, meta); },
+    logger: log,
+    untrustedStatusText: 'Start the web server with --trust-workspace to search code.',
+    untrustedSearchText: 'Start the web server with --trust-workspace before searching code.',
+    untrustedBuildText: 'Start the web server with --trust-workspace before building a code index.',
+    untrustedProxyText: 'Start the web server with --trust-workspace before controlling the embedding proxy.',
+    untrustedClearText: 'Start the web server with --trust-workspace before clearing a local index.',
+  });
 
   function saveMcpSelection(msg) {
     if (!trustWorkspace) {
@@ -1140,6 +1248,13 @@ function createWebServer(options) {
             timeoutMs: 20000,
             activeSet: activeHelperProcs,
           });
+          if (!listRes.ok) {
+            const detail = formatMcpListNotice('', listRes.err || formatExitMessage(listRes.code, listRes.signal));
+            log.warn(`saveMcpSelection failed to load MCP list: ${detail}`);
+            broadcastRaw({ type: 'mcpSaveResult', ok: false });
+            notice(detail);
+            return;
+          }
           current = summarizeMcpList(listRes.out);
           lastMcpServers = current;
         }
@@ -1186,18 +1301,30 @@ function createWebServer(options) {
       if (seq !== mcpListSeq || shuttingDown) return;
       if (!res.ok) {
         log.warn(`grok mcp list failed (code=${res.code}, signal=${res.signal || 'none'}): ${(res.err || '').trim()}`);
+        const text = formatMcpListNotice('', res.err || 'grok mcp list failed');
+        broadcastRaw({
+          type: 'mcpServers',
+          servers: Array.isArray(lastMcpServers) ? lastMcpServers : [],
+          error: text,
+        });
+        if (emitNotice) notice(text);
+        return;
       }
       const servers = summarizeMcpList(res.out);
       lastMcpServers = servers;
-      const text = formatMcpListNotice(res.out, res.ok ? '' : (res.err || 'grok mcp list failed'));
+      const text = formatMcpListNotice(res.out, '');
       broadcastRaw({ type: 'mcpServers', servers, error: servers.length ? '' : text });
-      if (emitNotice || !servers.length) notice(text);
+      if (emitNotice) notice(text);
     }).catch((err) => {
       if (seq !== mcpListSeq || shuttingDown) return;
       log.warn(`publishMcpList failed: ${(err && err.message) || String(err)}`);
       const text = formatMcpListNotice('', (err && err.message) || 'grok mcp list failed');
-      broadcastRaw({ type: 'mcpServers', servers: [], error: text });
-      notice(text);
+      broadcastRaw({
+        type: 'mcpServers',
+        servers: Array.isArray(lastMcpServers) ? lastMcpServers : [],
+        error: text,
+      });
+      if (emitNotice) notice(text);
     });
   }
 
@@ -1257,7 +1384,7 @@ function createWebServer(options) {
             const cur = conversations[idx];
             if ((Date.parse(f.updatedAt) || 0) > (Date.parse(cur.updatedAt) || 0)) {
               conversations[idx] = historyMetadata(f);
-              transcriptCache.delete(f.id);
+              evictTranscriptCacheEntry(f.id);
               changed = true;
             }
           }
@@ -1288,7 +1415,7 @@ function createWebServer(options) {
       const [removed] = conversations.splice(dropIdx, 1);
       if (removed) {
         deletedHistoryIds.add(removed.id);
-        transcriptCache.delete(removed.id);
+        evictTranscriptCacheEntry(removed.id);
         removedIds.push(removed.id);
       }
     }
@@ -1328,7 +1455,7 @@ function createWebServer(options) {
       if (sameEpoch) {
         activeConversationId = entry.id;
       }
-      transcriptCache.set(entry.id, snap);
+      cacheTranscript(entry.id, snap);
       if (existingIdx >= 0) conversations.splice(existingIdx, 1);
       conversations.unshift(historyMetadata(entry));
       await trimHistory();
@@ -1344,13 +1471,13 @@ function createWebServer(options) {
     const sid = String(id || '');
     if (!SAFE_ID_RE.test(sid) || deletedHistoryIds.has(sid)) return null;
     const meta = conversations.find((c) => c.id === sid) || null;
-    const cached = transcriptCache.get(sid);
+    const cached = getCachedTranscript(sid);
     if (meta && cached) return { ...meta, transcript: cached.map((e) => ({ ...e })) };
     if (trustWorkspace) {
       const fromDisk = await readHistoryFileById({ id: sid, cwd: CWD, trusted: true, logger: log });
       if (fromDisk) {
         if (deletedHistoryIds.has(sid)) return null;
-        if (fromDisk.transcript) transcriptCache.set(sid, fromDisk.transcript);
+        if (fromDisk.transcript) cacheTranscript(sid, fromDisk.transcript);
         return meta ? { ...fromDisk, pinned: meta.pinned === true } : fromDisk;
       }
     }
@@ -1371,6 +1498,7 @@ function createWebServer(options) {
       session.transcript = sanitizeTranscriptEvents(entry.transcript || []);
       session.sessionId = entry.sessionId || null;
       activeConversationId = entry.id;
+      hintSentForSessionId = null;
       compactSeed = null;
       lastContextWindow = null;
       if (optsLoad && optsLoad.resetContextBar) {
@@ -1397,7 +1525,7 @@ function createWebServer(options) {
     if (!SAFE_ID_RE.test(sid)) return;
     return enqueueHistoryOp(async () => {
       deletedHistoryIds.add(sid);
-      transcriptCache.delete(sid);
+      evictTranscriptCacheEntry(sid);
       conversations = conversations.filter((c) => c.id !== sid);
       if (activeConversationId === sid) activeConversationId = null;
       if (trustWorkspace) {
@@ -1432,7 +1560,7 @@ function createWebServer(options) {
         }
       }
       conversations = [];
-      transcriptCache.clear();
+      clearTranscriptCache();
       activeConversationId = null;
       saveState();
       broadcastRaw({ type: 'history', entries: [] });
@@ -1546,6 +1674,7 @@ function createWebServer(options) {
     }
     compactSeed = summary;
     session.sessionId = null;
+    hintSentForSessionId = null;
     if (sessionStats) {
       sessionStats = { ...sessionStats, sessionId: null, lastContextTokens: 0, contextUsedPercent: null };
     }
@@ -1584,7 +1713,7 @@ function createWebServer(options) {
         };
         deletedHistoryIds.delete(forked.id);
         activeConversationId = forked.id;
-        transcriptCache.set(forked.id, snap);
+        cacheTranscript(forked.id, snap);
         conversations.unshift(historyMetadata(forked));
         await trimHistory();
         if (trustWorkspace) {
@@ -1688,6 +1817,10 @@ function createWebServer(options) {
     const hadSummary = summarizing || Boolean(activeSummaryHandle);
     const hadPreSpawn = !activeTurn && preSpawnTurnId !== 0;
     cancelActiveSummary();
+    if (preSpawnAbort) {
+      try { preSpawnAbort.abort(); } catch (_) { /* ignore */ }
+      preSpawnAbort = null;
+    }
     const handle = activeTurn;
     if (detach || hadPreSpawn) {
       activeTurnId++;
@@ -1706,101 +1839,85 @@ function createWebServer(options) {
     }
   }
 
-  function refreshCodeHint() {
+  function refreshCodeHint(opts) {
     if (shuttingDown) return Promise.resolve();
-    const seq = ++codeStatusSeq;
-    if (!trustWorkspace) {
-      codeHint = '';
-      codeStatusProbed = true;
-      lastCodeStatus = {
-        type: 'codeStatus',
-        summary: 'Start the web server with --trust-workspace to search code.',
-        detail: '',
-        root: CWD,
-        source: '',
-        scope: 'folder',
-        blocks: 0,
-        indexedAt: '',
-        indexing: false,
-        proxyUp: false,
-        ready: false,
-      };
-      broadcastRaw(lastCodeStatus);
-      return Promise.resolve();
-    }
-    return semantic.describeTarget(CWD, CWD, { logger: log }).then((st) => {
-      if (seq !== codeStatusSeq || shuttingDown) return;
-      codeHint = (st && st.hint) || '';
-      codeStatusProbed = true;
-      const indexing = semantic.isIndexing();
-      lastCodeStatus = {
-        type: 'codeStatus',
-        summary: indexing ? 'Indexing… this spends embedding money.' : ((st && st.summary) || 'Code search'),
-        detail: (st && st.detail) || '',
-        root: (st && st.root) || CWD,
-        source: (st && st.source) || '',
-        scope: (st && st.scope) || 'folder',
-        blocks: Number(st && st.blocks) || 0,
-        indexedAt: (st && st.indexedAt) || '',
-        indexing,
-        proxyUp: Boolean(st && st.proxyUp),
-        ready: Boolean(st && st.ready),
-      };
-      broadcastRaw(lastCodeStatus);
-    }).catch((err) => {
-      if (seq !== codeStatusSeq || shuttingDown) return;
-      codeHint = '';
-      codeStatusProbed = true;
-      log.warn(`Code status check failed: ${(err && err.message) || String(err)}`);
-      lastCodeStatus = {
-        type: 'codeStatus',
-        summary: 'Code search is unavailable.',
-        detail: '',
-        root: CWD,
-        source: '',
-        scope: 'folder',
-        blocks: 0,
-        indexedAt: '',
-        indexing: false,
-        proxyUp: false,
-        ready: false,
-      };
-      broadcastRaw(lastCodeStatus);
-    });
+    return codeIndex.publishStatus({ fresh: Boolean(opts && opts.fresh) });
   }
 
-  function handleCodeRefresh() {
-    if (!trustWorkspace) {
-      notice('Start the web server with --trust-workspace before building a code index.');
-      refreshCodeHint();
-      return;
+  function handleCodeRefresh(opts) {
+    return codeIndex.refresh({ forceLocal: Boolean(opts && opts.forceLocal) });
+  }
+
+  function trySetMode(nextMode) {
+    if (!PERMISSION_MODES.includes(nextMode)) {
+      return { ok: false, status: 400, code: 'invalid_mode', error: `Invalid permission mode "${nextMode}".` };
     }
-    semantic.beginIndex(CWD, CWD, { logger: log }).then((started) => {
-      if (shuttingDown) return;
-      notice((started && started.notice) || 'Code index did not start.');
-      refreshCodeHint();
-      if (started && started.promise) {
-        started.promise.then((res) => {
-          if (shuttingDown) return;
-          const msg = (res && res.notice) || (res && res.ok
-            ? `Code index finished for ${started.name}.`
-            : 'Code index failed.');
-          notice(msg);
-          refreshCodeHint();
-        }).catch((err) => {
-          log.warn(`Code index promise rejected: ${(err && err.message) || String(err)}`);
-          if (shuttingDown) return;
-          notice('Code index failed.');
-          refreshCodeHint();
-        });
+    if (hasExplicitMode && nextMode !== config.mode) {
+      const msg = `Permission mode is locked to "${config.mode}" by --mode.`;
+      broadcastRaw({ type: 'state', state: snapshot() });
+      notice(msg);
+      return { ok: false, status: 403, code: 'mode_locked', error: msg };
+    }
+    if (!trustWorkspace && ELEVATED_MODES.has(nextMode)) {
+      const msg = `Start the web server with --trust-workspace to enable "${nextMode}" mode.`;
+      broadcastRaw({ type: 'state', state: snapshot() });
+      notice(msg);
+      return { ok: false, status: 403, code: 'workspace_untrusted', error: msg };
+    }
+    config.mode = nextMode;
+    saveState();
+    broadcastRaw({ type: 'state', state: snapshot() });
+    return { ok: true };
+  }
+
+  function applyEmbeddingsPatch(values, patchOpts) {
+    if (!isPlainObject(values)) return { changed: false, invalid: [] };
+    const deferBroadcast = Boolean(patchOpts && patchOpts.deferBroadcast);
+    const cur = normalizeEmbeddingsConfig(config.embeddings);
+    const next = Object.assign({}, cur);
+    let changed = false;
+    const invalid = [];
+    if ('embeddings.source' in values || 'source' in values) {
+      const raw = 'embeddings.source' in values ? values['embeddings.source'] : values.source;
+      const v = semanticApi.normalizeEmbeddingSource(raw);
+      if (v !== next.source) { next.source = v; changed = true; }
+    }
+    if ('embeddings.kiloDb' in values || 'kiloDb' in values) {
+      const raw = String('embeddings.kiloDb' in values ? values['embeddings.kiloDb'] : values.kiloDb || '').trim();
+      if (raw && !semanticApi.isValidKiloDbName(raw)) {
+        invalid.push('kiloDb');
+      } else if (raw !== next.kiloDb) {
+        next.kiloDb = raw;
+        changed = true;
       }
-    }).catch((err) => {
-      log.warn(`Code index start failed: ${(err && err.message) || String(err)}`);
-      if (!shuttingDown) {
-        notice('Code index failed.');
-        refreshCodeHint();
+    }
+    if ('embeddings.autoHint' in values || 'autoHint' in values) {
+      const raw = 'embeddings.autoHint' in values ? values['embeddings.autoHint'] : values.autoHint;
+      const v = semanticApi.normalizeAutoHint(raw);
+      if (v !== next.autoHint) { next.autoHint = v; changed = true; }
+    }
+    if ('embeddings.searchLimit' in values || 'searchLimit' in values) {
+      const raw = 'embeddings.searchLimit' in values ? values['embeddings.searchLimit'] : values.searchLimit;
+      const v = semanticApi.clampLimit(raw);
+      if (v !== next.searchLimit) { next.searchLimit = v; changed = true; }
+    }
+    if ('embeddings.searchMinScore' in values || 'searchMinScore' in values) {
+      const raw = 'embeddings.searchMinScore' in values ? values['embeddings.searchMinScore'] : values.searchMinScore;
+      const v = semanticApi.clampMinScore(raw);
+      if (v !== next.searchMinScore) { next.searchMinScore = v; changed = true; }
+    }
+    if (changed) {
+      config.embeddings = next;
+      if (!deferBroadcast) {
+        saveState();
+        broadcastRaw({ type: 'state', state: snapshot() });
+        refreshCodeHint({ fresh: true }).catch(() => {});
       }
-    });
+    } else if (invalid.length && !deferBroadcast) {
+      broadcastRaw({ type: 'state', state: snapshot() });
+      notice(`Ignored invalid embeddings setting: ${invalid.join(', ')}.`);
+    }
+    return { changed, invalid };
   }
 
   async function runTurn(text, displayPrompt, turnOpts) {
@@ -1833,24 +1950,31 @@ function createWebServer(options) {
     if (usedCompactSeed) {
       cliPrompt = `Context from earlier in this conversation (summary of prior turns, produced by grok):\n\n${usedCompactSeed}\n\n---\n\nContinue the conversation. The user's next message follows:\n\n${cliPrompt}`;
     }
+    let injectedHint = false;
     if (trustWorkspace) {
       preSpawnTurnId = turnId;
+      const isFirstTurn = !session.sessionId || hintSentForSessionId !== session.sessionId;
+      const probeAc = new AbortController();
+      preSpawnAbort = probeAc;
       try {
-        const st = await semantic.describeTarget(CWD, CWD, { hintOnly: true, logger: log });
-        codeHint = (st && st.hint) || '';
+        const hint = await codeIndex.getTurnHint({ isFirstTurn, signal: probeAc.signal });
+        if (hint) {
+          cliPrompt = hint + cliPrompt;
+          injectedHint = true;
+        }
       } catch (err) {
-        codeHint = '';
         log.warn(`Code search hint check failed: ${(err && err.message) || String(err)}`);
       } finally {
+        if (preSpawnAbort === probeAc) preSpawnAbort = null;
         if (preSpawnTurnId === turnId) preSpawnTurnId = 0;
       }
       if (turnId !== activeTurnId || conversationEpoch !== turnEpoch || !running || shuttingDown) {
         return;
       }
-    } else {
-      codeHint = '';
+      if (injectedHint) {
+        hintSentForSessionId = session.sessionId || '__pending__';
+      }
     }
-    if (codeHint) cliPrompt = codeHint + cliPrompt;
 
     const sid = session.sessionId && isSafeSessionId(session.sessionId) ? session.sessionId : null;
     const configuredEffort = config.reasoningEffort;
@@ -1882,7 +2006,9 @@ function createWebServer(options) {
         log.error(`Turn ${turnId} spawn threw: ${(err && err.code) || String(err)}`);
         emit({
           kind: 'turn_error',
-          message: err && err.code === 'ENOENT' ? `grok executable not found at "${attemptedBin}"` : String(err),
+          message: err && err.code === 'ENOENT'
+            ? `grok executable not found at "${attemptedBin}". Ensure grok is installed on PATH.`
+            : String(err),
         });
         emit({ kind: 'turn_end', cancelled: false, code: -1, signal: null });
         broadcastRaw({ type: 'state', state: snapshot() });
@@ -1894,7 +2020,11 @@ function createWebServer(options) {
       onEvent(ui) {
         if (turnId !== activeTurnId) return;
         if (ui.kind === 'system') {
-          if (ui.sessionId && isSafeSessionId(ui.sessionId)) { session.sessionId = ui.sessionId; saveState(); }
+          if (ui.sessionId && isSafeSessionId(ui.sessionId)) {
+            session.sessionId = ui.sessionId;
+            if (hintSentForSessionId === '__pending__') hintSentForSessionId = ui.sessionId;
+            saveState();
+          }
           if (ui.auth) auth = 'signed-in';
           emit(ui);
           return;
@@ -1906,7 +2036,11 @@ function createWebServer(options) {
           return;
         }
         if (ui.kind === 'result') {
-          if (ui.sessionId && isSafeSessionId(ui.sessionId)) { session.sessionId = ui.sessionId; saveState(); }
+          if (ui.sessionId && isSafeSessionId(ui.sessionId)) {
+            session.sessionId = ui.sessionId;
+            if (hintSentForSessionId === '__pending__') hintSentForSessionId = ui.sessionId;
+            saveState();
+          }
           if (typeof ui.contextWindow === 'number' && ui.contextWindow > 0) lastContextWindow = ui.contextWindow;
           if (!turnContextTokens && ui.usage) {
             const fallbackTok = extractContextTokens(ui.usage);
@@ -1937,7 +2071,7 @@ function createWebServer(options) {
           emit({
             kind: 'turn_error',
             message: summary.spawnError.code === 'ENOENT'
-              ? `grok executable not found at "${attemptedBin}"`
+              ? `grok executable not found at "${attemptedBin}". Ensure grok is installed on PATH.`
               : String(summary.spawnError),
           });
           emit({ kind: 'turn_end', cancelled: false, code: -1, signal: null });
@@ -1955,6 +2089,7 @@ function createWebServer(options) {
 
         if (summary.badResume) {
           session.sessionId = null;
+          hintSentForSessionId = null;
           if (sessionStats) {
             sessionStats = {
               ...sessionStats,
@@ -2016,10 +2151,8 @@ function createWebServer(options) {
 
   function handleLocalSlash(text, returnClientAction) {
     if (typeof text !== 'string' || !text.startsWith('/')) return { handled: false };
-    const parts = text.trim().split(/\s+/);
-    const cmd = parts[0].toLowerCase();
-    const args = parts.slice(1);
-    const arg1 = (args[0] || '').trim();
+    const { cmd, rest, arg1 } = splitSlashInput(text);
+    if (!cmd) return { handled: false };
     const entry = lookupSlashCommand(cmd, slashRegistry);
     if (!entry) return { handled: false };
 
@@ -2044,18 +2177,18 @@ function createWebServer(options) {
           notice(`Current model: ${config.model || defaultModel || 'CLI default'}. Available: ${models.join(', ') || 'unknown'}`);
         }
         return { handled: true };
-      case 'handleAlwaysApprove':
-        config.mode = 'bypassPermissions';
-        saveState();
-        broadcastRaw({ type: 'state', state: snapshot() });
+      case 'handleAlwaysApprove': {
+        const res = trySetMode('bypassPermissions');
+        if (!res.ok) return { handled: true, httpError: res };
         notice('Always approve enabled (bypassPermissions).');
         return { handled: true };
-      case 'handleAutoReview':
-        config.mode = 'auto';
-        saveState();
-        broadcastRaw({ type: 'state', state: snapshot() });
+      }
+      case 'handleAutoReview': {
+        const res = trySetMode('auto');
+        if (!res.ok) return { handled: true, httpError: res };
         notice('Auto-review enabled.');
         return { handled: true };
+      }
       case 'handleEffort': {
         const wanted = arg1.toLowerCase();
         if (!REASONING_EFFORTS.includes(wanted)) {
@@ -2147,9 +2280,12 @@ function createWebServer(options) {
           }
         }).catch(() => {});
         return { handled: true };
-      case 'handleSettings':
-        notice('Configure the web GUI via CLI flags (`--cwd`, `--port`, `--mode`, `--compact-model`, `--max-history`, `--no-stream-partial`, `--extra-args`, `--trust-workspace`); model & permission mode are in the header.');
+      case 'handleSettings': {
+        const action = { type: 'openWebPreferences' };
+        if (returnClientAction) return { handled: true, clientActionPromise: Promise.resolve(action) };
+        broadcastRaw(action);
         return { handled: true };
+      }
       case 'handlePrivacy':
         notice('Privacy: Grok Build uses your grok.com CLI credentials (~/.grok/auth.json) and persists per-cwd web state in ~/.grok/web-state/<hash>.json (mode 600).');
         return { handled: true };
@@ -2188,14 +2324,7 @@ function createWebServer(options) {
         publishMcpList({ emitNotice: true });
         return { handled: true };
       case 'handleSearch': {
-        if (!trustWorkspace) {
-          notice('Start the web server with --trust-workspace before searching code.');
-          return { handled: true };
-        }
-        const question = args.join(' ').trim();
-        semantic.queryIndex(CWD, CWD, question, { logger: log }).then((res) => {
-          notice((res && res.notice) || 'Search failed.');
-        }).catch((err) => {
+        codeIndex.search(rest, { inline: false }).catch((err) => {
           log.warn(`Code search failed: ${(err && err.message) || String(err)}`);
           notice('Search failed.');
         });
@@ -2207,7 +2336,7 @@ function createWebServer(options) {
       case 'handleReviewTeam':
       case 'handleBoost': {
         const kind = entry.steerKind;
-        const task = args.join(' ').trim();
+        const task = rest;
         const prompt = kind ? buildSteerPrompt(kind, task) : '';
         if (prompt) {
           const override = steerEffortOverride(config.reasoningEffort);
@@ -2235,7 +2364,7 @@ function createWebServer(options) {
       case 'handleSkillInvoke': {
         const skill = entry.__skill;
         if (!skill) return { handled: true };
-        const userArgs = args.join(' ');
+        const userArgs = rest;
         const expanded = `${skill.body}\n\n---\nUser request: ${userArgs || '(no arguments given)'}`;
         return {
           handled: true,
@@ -2248,6 +2377,89 @@ function createWebServer(options) {
     }
   }
 
+  function applyWebPreferences(values) {
+    if (!isPlainObject(values)) return { ok: true };
+    if ('mode' in values && typeof values.mode === 'string' && values.mode !== config.mode) {
+      const mRes = trySetMode(values.mode);
+      if (!mRes.ok) return mRes;
+    }
+    let changed = false;
+    let modelChanged = false;
+    let maxHistoryChanged = false;
+    const rejected = [];
+    if ('model' in values && typeof values.model === 'string') {
+      const m = values.model.trim();
+      if (m && !isSafeCliValue(m)) {
+        rejected.push('model');
+      } else if (m !== config.model) {
+        config.model = m;
+        lastContextWindow = null;
+        if (sessionStats) { sessionStats.detectedContextWindow = null; sessionStats.contextWindow = null; sessionStats.contextUsedPercent = null; }
+        changed = true;
+        modelChanged = true;
+      }
+    }
+    if ('showThinking' in values) {
+      const v = Boolean(values.showThinking);
+      if (v !== config.showThinking) { config.showThinking = v; changed = true; }
+    }
+    if ('reasoningEffort' in values && typeof values.reasoningEffort === 'string') {
+      const v = values.reasoningEffort.trim().toLowerCase();
+      if (REASONING_EFFORTS.includes(v) && v !== config.reasoningEffort) { config.reasoningEffort = v; changed = true; }
+    }
+    if ('timestamps' in values && typeof values.timestamps === 'string') {
+      const v = values.timestamps.trim().toLowerCase();
+      if (TIMESTAMP_MODES.includes(v) && v !== config.timestamps) { config.timestamps = v; changed = true; }
+    }
+    if ('streamPartial' in values) {
+      const v = Boolean(values.streamPartial);
+      if (v !== config.streamPartial) { config.streamPartial = v; changed = true; }
+    }
+    if ('compactModel' in values && typeof values.compactModel === 'string') {
+      const cm = values.compactModel.trim();
+      if (cm && !isSafeCliValue(cm)) {
+        rejected.push('compactModel');
+      } else if (cm !== config.compactModel) {
+        config.compactModel = cm;
+        changed = true;
+      }
+    }
+    if ('maxHistory' in values) {
+      const n = Number(values.maxHistory);
+      if (Number.isFinite(n)) {
+        const clamped = Math.max(10, Math.min(1000, Math.floor(n)));
+        if (clamped !== config.maxHistory) { config.maxHistory = clamped; changed = true; maxHistoryChanged = true; }
+      }
+    }
+    const embRes = applyEmbeddingsPatch(values, { deferBroadcast: true });
+    if (embRes.invalid.length) rejected.push(...embRes.invalid);
+    if (changed || embRes.changed) {
+      saveState();
+      broadcastRaw({ type: 'state', state: snapshot() });
+    }
+    if (embRes.changed) {
+      refreshCodeHint({ fresh: true }).catch(() => {});
+    }
+    if (modelChanged) {
+      ensureContextWindowForStats().then(() => broadcastRaw({ type: 'state', state: snapshot() })).catch(() => {});
+    }
+    if (maxHistoryChanged) {
+      enqueueHistoryOp(async () => {
+        await trimHistory();
+        saveState();
+        broadcastRaw({ type: 'history', entries: sortedConversations() });
+      }).catch(() => {});
+    }
+    if (rejected.length) {
+      notice(changed || embRes.changed
+        ? `Preferences saved (ignored invalid: ${rejected.join(', ')}).`
+        : `Ignored invalid preference value: ${rejected.join(', ')}.`);
+    } else if (changed || embRes.changed) {
+      notice('Preferences saved.');
+    }
+    return { ok: true };
+  }
+
   function handleMessage(msg, returnClientAction) {
     if (!msg || typeof msg !== 'object') return null;
     switch (msg.type) {
@@ -2255,11 +2467,34 @@ function createWebServer(options) {
         publishMcpList();
         break;
       case 'codeStatus':
-        refreshCodeHint();
+        refreshCodeHint({ fresh: Boolean(msg.fresh) });
         break;
       case 'codeRefresh':
-        handleCodeRefresh();
+        handleCodeRefresh({ forceLocal: Boolean(msg.forceLocal) });
         break;
+      case 'codeCancel':
+        codeIndex.cancel().catch(() => {});
+        break;
+      case 'codeClearLocal':
+        codeIndex.clearLocal().catch(() => {});
+        break;
+      case 'codeSearch':
+        codeIndex.search(msg.question, { inline: true }).catch(() => {});
+        break;
+      case 'codeStartProxy':
+        codeIndex.startProxy().catch(() => {});
+        break;
+      case 'codeStopProxy':
+        codeIndex.stopProxy().catch(() => {});
+        break;
+      case 'setEmbeddingsSettings':
+        applyEmbeddingsPatch(msg.values);
+        break;
+      case 'updateWebPreferences': {
+        const res = applyWebPreferences(msg.values);
+        if (!res.ok) return { __httpError: res };
+        return null;
+      }
       case 'saveMcpSelection':
         saveMcpSelection(msg);
         break;
@@ -2270,6 +2505,7 @@ function createWebServer(options) {
       case 'send': {
         const slashRes = handleLocalSlash(msg.text, returnClientAction);
         if (slashRes.handled) {
+          if (slashRes.httpError) return { __httpError: slashRes.httpError };
           if (slashRes.clientActionPromise) return slashRes.clientActionPromise;
           if (slashRes.workPromise) return slashRes.workPromise.then(() => null);
           return null;
@@ -2287,6 +2523,7 @@ function createWebServer(options) {
         session.sessionId = null;
         session.transcript = [];
         activeConversationId = null;
+        hintSentForSessionId = null;
         sessionStats = null;
         lastContextWindow = null;
         compactSeed = null;
@@ -2306,11 +2543,9 @@ function createWebServer(options) {
         break;
       }
       case 'setMode': {
-        const mode = String(msg.mode || 'bypassPermissions');
-        if (!PERMISSION_MODES.includes(mode)) break;
-        config.mode = mode;
-        saveState();
-        broadcastRaw({ type: 'state', state: snapshot() });
+        const mode = String(msg.mode || '');
+        const res = trySetMode(mode);
+        if (!res.ok) return { __httpError: res };
         break;
       }
       case 'listHistory':
@@ -2370,9 +2605,12 @@ function createWebServer(options) {
         refreshCliInfo().catch((err) => log.warn(`refreshAuth failed: ${(err && err.message) || String(err)}`));
         break;
       case 'openSettings':
-      case 'openSettingsPanel':
-        notice('Configure the web GUI via CLI flags (`--cwd`, `--port`, `--mode`, `--compact-model`, `--max-history`, `--extra-args`, `--trust-workspace`); model and permission mode are in the header.');
+      case 'openSettingsPanel': {
+        const action = { type: 'openWebPreferences' };
+        if (returnClientAction) return action;
+        broadcastRaw(action);
         break;
+      }
       case 'openExternal':
         break;
       default:
@@ -2446,10 +2684,42 @@ function createWebServer(options) {
     return '';
   }
 
+  function pruneExpiredSseTickets() {
+    const now = Date.now();
+    for (const [k, v] of Array.from(sseTickets.entries())) {
+      if (!v || now > v.expiresAt) sseTickets.delete(k);
+    }
+  }
+
+  function consumeSseTicket(ticket) {
+    if (typeof ticket !== 'string' || !ticket) return null;
+    pruneExpiredSseTickets();
+    const rec = sseTickets.get(ticket);
+    if (!rec) return null;
+    sseTickets.delete(ticket);
+    if (Date.now() > rec.expiresAt) return null;
+    if (rec.sid) {
+      const sess = sessions.get(rec.sid);
+      if (!sess || (Date.now() - sess.createdAt) > sessionTtlMs) {
+        if (sess) sessions.delete(rec.sid);
+        return null;
+      }
+      return { ok: true, mode: 'ticket', session: sess };
+    }
+    return { ok: true, mode: 'ticket', session: null };
+  }
+
   function authenticateRequest(req, url, allowQueryToken) {
     const explicit = extractExplicitToken(req, url, Boolean(allowQueryToken));
     if (explicit && tokensMatch(explicit, TOKEN)) {
       return { ok: true, mode: 'token', session: null };
+    }
+    if (allowQueryToken) {
+      const ticket = url.searchParams.get('ticket') || '';
+      if (ticket) {
+        const ticketAuth = consumeSseTicket(ticket);
+        if (ticketAuth) return ticketAuth;
+      }
     }
     const cookies = parseCookies(req.headers.cookie);
     if (cookies.grok_sid) {
@@ -2744,7 +3014,50 @@ function createWebServer(options) {
       return;
     }
 
-    // 4. Authenticated SSE stream with immutable delta catch-up (?t= query auth allowed ONLY here)
+    // 4a. Short-lived single-use SSE ticket (preferred over ?t= query fallback)
+    if (p === '/api/events/ticket') {
+      if (req.method !== 'POST') {
+        sendText(res, 405, 'method not allowed');
+        return;
+      }
+      if (!isAllowedOrigin(req.headers.origin, req.headers.host, allowedHosts, publicOrigins)) {
+        sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const rl = isAuthRateLimited(ip);
+      if (rl.limited) {
+        sendJson(res, 429, { ok: false, error: 'Too many authentication attempts. Try again later.' }, {
+          'Retry-After': String(rl.retryAfterSec),
+          'Cache-Control': 'no-store',
+        });
+        return;
+      }
+      const info = authenticateRequest(req, url, false);
+      if (!info.ok) {
+        recordAuthFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' });
+        return;
+      }
+      if (!verifyCsrf(req, info)) {
+        sendJson(res, 403, { ok: false, error: 'invalid csrf token' });
+        return;
+      }
+      pruneExpiredSseTickets();
+      const ticket = crypto.randomBytes(24).toString('hex');
+      sseTickets.set(ticket, {
+        sid: info.session ? info.session.sid : '',
+        mode: info.mode,
+        expiresAt: Date.now() + SSE_TICKET_TTL_MS,
+      });
+      while (sseTickets.size > MAX_SSE_TICKETS) {
+        const oldest = sseTickets.keys().next().value;
+        sseTickets.delete(oldest);
+      }
+      sendJson(res, 200, { ok: true, ticket, expiresInSec: Math.floor(SSE_TICKET_TTL_MS / 1000) }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+
+    // 4. Authenticated SSE stream with immutable delta catch-up (?ticket= or legacy ?t= allowed ONLY here)
     if (p === '/api/events') {
       if (req.method !== 'GET') {
         sendText(res, 405, 'method not allowed');
@@ -2799,10 +3112,12 @@ function createWebServer(options) {
       }
 
       clients.set(res, { sid: info.session ? info.session.sid : '' });
-      if (lastCodeStatus) {
-        writeSseFrame(res, `data: ${JSON.stringify(lastCodeStatus)}\n\n`);
-      } else if (!codeStatusProbed) {
-        refreshCodeHint();
+      const cachedCode = codeIndex.getLastStatus();
+      if (cachedCode) {
+        writeSseFrame(res, `data: ${JSON.stringify(cachedCode)}\n\n`);
+      }
+      if (!codeIndex.isProbed() || !cachedCode || !cachedCode.proxyUp) {
+        refreshCodeHint({ fresh: true });
       }
       const cleanupClient = () => clients.delete(res);
       req.on('close', cleanupClient);
@@ -2836,8 +3151,16 @@ function createWebServer(options) {
         return;
       }
       readJsonBody(req, res, 1000000, (body) => {
-        Promise.resolve().then(() => handleMessage(body, true)).then((clientAction) => {
-          sendJson(res, 200, clientAction ? { ok: true, clientAction } : { ok: true });
+        Promise.resolve().then(() => handleMessage(body, true)).then((result) => {
+          if (result && result.__httpError) {
+            sendJson(res, result.__httpError.status || 403, {
+              ok: false,
+              code: result.__httpError.code || 'forbidden',
+              error: result.__httpError.error || 'forbidden',
+            });
+            return;
+          }
+          sendJson(res, 200, result ? { ok: true, clientAction: result } : { ok: true });
         }).catch((err) => {
           sendJson(res, 400, { ok: false, error: String(err) });
         });
@@ -3022,15 +3345,17 @@ function createWebServer(options) {
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
     mcpListSeq++;
-    codeStatusSeq++;
     skillRefreshSeq++;
+    sseTickets.clear();
     clearInterval(pingInterval);
-    cancelActiveSummary();
 
     const procsToDrain = [];
+    // Capture summary child process BEFORE cancelActiveSummary() nulls activeSummaryHandle!
+    if (activeSummaryHandle && activeSummaryHandle.proc) procsToDrain.push(activeSummaryHandle.proc);
     if (activeTurn && activeTurn.proc) procsToDrain.push(activeTurn.proc);
+    cancelActiveSummary();
     stopChild(true);
-    if (semantic && typeof semantic.dispose === 'function') semantic.dispose();
+    const codeDisposePromise = Promise.resolve(codeIndex.dispose()).catch(() => {});
     for (const h of Array.from(activeHelperProcs)) {
       if (h && h.proc) procsToDrain.push(h.proc);
       terminateProcess(h.proc, { graceMs: 500, detached: h.detached });
@@ -3057,7 +3382,7 @@ function createWebServer(options) {
     const liveStopPromise = liveIpc ? liveIpc.stop().catch(() => {}) : Promise.resolve();
     let drainTimer = null;
     shutdownPromise = Promise.race([
-      Promise.allSettled([closePromise, liveStopPromise, drainProcs, historyQueue, saveQueue]),
+      Promise.allSettled([closePromise, liveStopPromise, codeDisposePromise, drainProcs, historyQueue, saveQueue]),
       new Promise((resolve) => {
         drainTimer = setTimeout(resolve, 2600);
         if (drainTimer && typeof drainTimer.unref === 'function') drainTimer.unref();

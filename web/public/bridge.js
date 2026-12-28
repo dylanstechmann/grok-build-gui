@@ -133,11 +133,54 @@
     return headers;
   }
 
-  function authUrl(basePath) {
+  function isSafeExternalUrl(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return false;
+    if (typeof URL === 'function') {
+      try {
+        const u = new URL(trimmed);
+        if (u.username || u.password) return false;
+        if (u.protocol === 'https:') return true;
+        if (u.protocol === 'http:') {
+          const host = String(u.hostname || '').toLowerCase();
+          return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+        }
+        return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    if (/^https:\/\/[^\s/@?#]+(?::\d{1,5})?(?:[/?#].*)?$/i.test(trimmed)) return true;
+    return /^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?(?:[/?#].*)?$/i.test(trimmed);
+  }
+
+  function authUrl(basePath, ticket) {
     const qs = [];
-    if (!useCookieAuth && tabToken) qs.push('t=' + encodeURIComponent(tabToken));
+    if (ticket) {
+      qs.push('ticket=' + encodeURIComponent(ticket));
+    } else if (!useCookieAuth && tabToken) {
+      qs.push('t=' + encodeURIComponent(tabToken));
+    }
     if (basePath === '/api/events' && lastEventId) qs.push('after=' + encodeURIComponent(lastEventId));
     return qs.length ? `${basePath}?${qs.join('&')}` : basePath;
+  }
+
+  async function requestSseTicket() {
+    if (useCookieAuth || !tabToken || typeof fetch !== 'function') return '';
+    try {
+      const res = await fetch('/api/events/ticket', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: buildAuthHeaders(),
+      });
+      if (!res || !res.ok || typeof res.json !== 'function') return '';
+      const data = await res.json();
+      if (data && data.ok === true && typeof data.ticket === 'string' && data.ticket.length >= 16) {
+        return data.ticket;
+      }
+    } catch (_) { /* fall back to ?t= on minimal servers/stubs */ }
+    return '';
   }
 
   function showPairDialog(errText) {
@@ -305,12 +348,9 @@
     }, delay);
   }
 
-  function connect() {
-    if (source) return;
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    const myGen = ++connectGen;
-    sseOpen = false;
-    source = new EventSource(authUrl('/api/events'));
+  function openEventSource(myGen, ticket) {
+    if (myGen !== connectGen || source) return;
+    source = new EventSource(authUrl('/api/events', ticket));
     source.onopen = () => {
       if (myGen !== connectGen) return;
       sseOpen = true;
@@ -332,13 +372,16 @@
       // server will push authoritative state on reconnect.
       deliver({ type: 'state', state: { busy: false, _disconnected: true } });
       const closed = Boolean(source && typeof source.readyState === 'number' && source.readyState === 2);
+      const usedTicket = Boolean(ticket);
       if (!disconnectedNotified) {
         disconnectedNotified = true;
-        dispatchNotice(closed
+        dispatchNotice((closed || usedTicket)
           ? 'Connection to local Grok web server closed — checking session and reconnecting…'
           : 'Disconnected from local Grok web server — attempting to reconnect…');
       }
-      if (closed) {
+      // Single-use SSE tickets cannot be replayed by browser EventSource auto-reconnect:
+      // close immediately so connect() mints a fresh ticket instead of triggering 401/403 loops.
+      if (closed || usedTicket) {
         closeSource();
         if (typeof fetch === 'function') {
           fetch('/api/auth/session', {
@@ -387,6 +430,22 @@
     }
   }
 
+  function connect() {
+    if (source) return;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    const myGen = ++connectGen;
+    sseOpen = false;
+    if (!useCookieAuth && tabToken) {
+      requestSseTicket().then((ticket) => {
+        openEventSource(myGen, ticket);
+      }).catch(() => {
+        openEventSource(myGen, '');
+      });
+      return;
+    }
+    openEventSource(myGen, '');
+  }
+
   function reconnectNow() {
     if (!authReady) return;
     const now = Date.now();
@@ -409,13 +468,22 @@
       });
       if (!res.ok) {
         const fallback = `Request failed (HTTP ${res.status}). Check your token or local server.`;
-        const detail = await parseErrorDetail(res, fallback);
-        if (res.status === 401 || res.status === 403) {
+        let body = null;
+        if (typeof res.json === 'function') {
+          try { body = await res.json(); } catch (_) { body = null; }
+        }
+        const detail = (body && typeof body.error === 'string' && body.error.trim()) ? body.error.trim() : fallback;
+        const isPolicyDenied = Boolean(res.status === 403 && body && typeof body.code === 'string' && body.code);
+        if (res.status === 401 || (res.status === 403 && !isPolicyDenied)) {
           authReady = false;
           sseOpen = false;
           showPairDialog(detail);
         }
-        if (msg && msg.type === 'send') {
+        if (msg && msg.type === 'codeSearch') {
+          deliver({ type: 'codeSearchResults', ok: false, question: String(msg.question || ''), notice: detail, results: [] });
+        } else if (isPolicyDenied && sseOpen) {
+          // Server already broadcast the authoritative policy notice + state over SSE.
+        } else if (msg && msg.type === 'send') {
           deliver({ type: 'event', event: { kind: 'turn_error', message: detail, retryPrompt: msg.text } });
         } else {
           dispatchNotice(detail);
@@ -432,7 +500,9 @@
       }
     } catch (_) {
       const detail = 'Could not reach the local Grok web server. Make sure `npm run web` is still running.';
-      if (msg && msg.type === 'send') {
+      if (msg && msg.type === 'codeSearch') {
+        deliver({ type: 'codeSearchResults', ok: false, question: String(msg.question || ''), notice: detail, results: [] });
+      } else if (msg && msg.type === 'send') {
         deliver({ type: 'event', event: { kind: 'turn_error', message: detail, retryPrompt: msg.text } });
       } else {
         dispatchNotice(detail);
@@ -441,8 +511,10 @@
   }
 
   async function sendPostMessage(msg) {
-    if (msg && msg.type === 'openExternal' && /^https?:\/\//i.test(msg.href || '')) {
-      window.open(msg.href, '_blank', 'noopener,noreferrer');
+    if (msg && msg.type === 'openExternal') {
+      if (isSafeExternalUrl(msg.href)) {
+        window.open(msg.href.trim(), '_blank', 'noopener,noreferrer');
+      }
       return;
     }
     // SSE `/api/events` handles initial state + transcript sync; skip chat.js's
