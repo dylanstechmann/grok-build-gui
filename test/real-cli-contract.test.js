@@ -82,3 +82,16 @@ test('real-cli (read-only): grok --version, --help, models, and mcp list match p
     assert.equal(typeof item.disabled, 'boolean');
   }
 });
+
+test('real-cli (read-only): semantic.listKiloDatabases parses full kilo-query.js --list output (>4KB)', async (t) => {
+  const fs = require('node:fs');
+  const semantic = require('../lib/semantic');
+  if (!fs.existsSync(semantic.KILO_QUERY)) {
+    t.skip(`kilo-query.js not present at ${semantic.KILO_QUERY}`);
+    return;
+  }
+  const client = semantic.createSemanticClient();
+  const res = await client.listKiloDatabases('', { fresh: true });
+  assert.equal(res.ok, true, `listKiloDatabases failed: ${res.error || 'unknown'}`);
+  assert.ok(Array.isArray(res.databases), 'databases must be an array');
+});
